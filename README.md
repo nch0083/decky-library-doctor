@@ -6,26 +6,21 @@ Decky Loader plugin for cleaning and maintaining non-Steam shortcuts on Steam De
 
 ## Current version
 
-**v0.19.1 · by nach**
+**v0.20.0 · by nach**
 
 ## Features
 
 - Find broken non-Steam shortcuts.
 - Distinguish missing executables from offline storage.
-- Detect duplicate shortcuts and delete multiple selected duplicates.
-- Scan configured folders recursively for unregistered `.exe` files.
-- Mark non-game executables as **Not a game**.
+- Detect duplicate shortcuts with artwork previews and delete multiple selected duplicates.
+- Scan configured folders recursively for unregistered `.exe` files and manage unregistered game folders in one unified view (add selected `.exe`s to Steam, mark as **Not a game**, or safely delete the folder with size preview).
 - Add discovered executables to Steam with a configurable default Proton tool.
 - Show SSD / SD storage badges for executable paths.
-- Review games from a selected Steam collection before deleting both the game folder and non-Steam shortcut.
-- Adjust inferred delete paths wider or narrower before deletion.
-- Back up `shortcuts.vdf` before shortcut deletion.
+- Clean up games from any selected Steam collection **without running a full folder scan**, including folder size previews, total space to free, and wider/narrower delete path adjustment.
+- Back up `shortcuts.vdf` before shortcut deletion and automatically remove deleted shortcuts from all Steam collections.
+- Storage groups and space-recovery mode with 6-hour size caching and targeted cache invalidation on delete.
+- Internal SSD vs SD/removable storage summaries with multi-select space recovery.
 - Korean, Japanese and English UI localization.
-- Scan progress and debug checkpoints for troubleshooting.
-- Storage groups and space-recovery mode for large non-Steam libraries.
-- Internal SSD vs SD/removable storage summaries.
-- Multi-select games and preview total space to free before deletion.
-- Orphan-folder cleanup for game folders found by manual scan but not registered as non-Steam shortcuts.
 
 ## Build
 
@@ -48,8 +43,8 @@ It does **not** install the plugin or restart Decky.
 Push a version tag matching `package.json`, for example:
 
 ```bash
-git tag v0.19.1
-git push origin v0.19.1
+git tag v0.20.0
+git push origin v0.20.0
 ```
 
 GitHub Actions will automatically:
@@ -58,7 +53,7 @@ GitHub Actions will automatically:
 2. Build the plugin.
 3. Package the Decky ZIP.
 4. Create a GitHub Release.
-5. Attach `LibraryDoctor-v0.19.1.zip`.
+5. Attach `LibraryDoctor-v0.20.0.zip`.
 
 The tag version must match the version in `package.json`.
 

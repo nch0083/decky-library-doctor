@@ -19,15 +19,52 @@ class Plugin:
     ARTWORK_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
     SIZE_CACHE_TTL_SECONDS = 6 * 60 * 60
 
+    def __init__(self):
+        self._init_runtime_state()
+
+    def _init_runtime_state(self):
+        self._scan_state_lock = threading.Lock()
+        self._size_cache_lock = threading.Lock()
+        self._active_scan_event = None
+        self._active_scan_task = None
+        self._scan_sequence = 0
+        self._last_scan_result = None
+        self._last_scan_result_id = 0
+        self._last_scan_error = None
+        now = time.time()
+        self._scan_state = {
+            "active": False,
+            "scanId": 0,
+            "currentFolder": "",
+            "rootFolder": "",
+            "visitedFolders": 0,
+            "foundExes": 0,
+            "phase": "idle",
+            "phaseDetail": "",
+            "startedAt": now,
+            "phaseStartedAt": now,
+            "lastUpdateAt": now,
+            "stopRequested": False,
+            "resultReady": False,
+            "resultError": None,
+        }
+
+    def _user_home(self) -> str:
+        raw = str(getattr(decky, "DECKY_USER_HOME", "") or "").strip()
+        if not raw:
+            raw = os.path.expanduser("~") or "/home/deck"
+        return self._canonical_path(raw) or "/home/deck"
+
     def _settings_file(self) -> Path:
         return Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "settings.json"
 
     def _load_settings(self):
+        user_home = self._user_home()
         defaults = {
             "watchedFolders": [],
-            "recursiveFolderScan": True,
             "ignoredExecutables": [],
             "defaultCompatTool": "",
+            "userHome": user_home,
         }
         path = self._settings_file()
         if not path.exists():
@@ -45,33 +82,46 @@ class Plugin:
                 value = str(value or "").strip()
                 if value and value not in watched_folders:
                     watched_folders.append(value)
+
             ignored = []
             raw_ignored = data.get("ignoredExecutables", [])
             if isinstance(raw_ignored, list):
                 for value in raw_ignored:
-                    value = self._canonical_path(str(value or ""))
-                    if value and value not in ignored:
-                        ignored.append(value)
+                    normalized = self._scan_path(str(value or ""))
+                    if normalized and normalized not in ignored:
+                        ignored.append(normalized)
+
             return {
                 "watchedFolders": watched_folders,
-                "recursiveFolderScan": True,
                 "ignoredExecutables": ignored,
                 "defaultCompatTool": str(data.get("defaultCompatTool", defaults["defaultCompatTool"]) or ""),
+                "userHome": user_home,
             }
         except Exception as exc:
             decky.logger.exception("Failed reading Library Doctor settings: %s", exc)
             return defaults
 
-
     def _protected_delete_paths(self):
+        user_home = self._user_home()
         protected = {
-            "/", "/home", "/home/deck", "/run", "/run/media", "/run/media/deck",
-            "/mnt", "/media",
+            "/",
+            "/home",
+            "/home/deck",
+            user_home,
+            str(Path(user_home).parent),
+            "/run",
+            "/run/media",
+            "/run/media/deck",
+            "/mnt",
+            "/media",
         }
         for folder in self._load_settings().get("watchedFolders", []):
-            c = self._canonical_path(folder)
-            if c:
-                protected.add(c)
+            canonical = self._canonical_path(folder)
+            if canonical:
+                protected.add(canonical)
+            lexical = self._scan_path(folder)
+            if lexical:
+                protected.add(lexical)
         return protected
 
     def _validate_delete_target(self, target_path: str, exe_path: str = ""):
@@ -95,34 +145,150 @@ class Plugin:
                 return False, "Executable is outside the selected deletion folder.", target
         return True, "", target
 
-    async def prepare_delete_candidate(self, exe_path: str, start_dir: str = ""):
-        exe = self._canonical_path(exe_path)
-        settings = self._load_settings()
-        suggested = ""
-        for watched in settings.get("watchedFolders", []):
-            watched_path = Path(self._canonical_path(watched))
+    def _suggest_delete_path(self, exe: str, start_dir: str, watched_paths):
+        """Infer the best delete folder for a shortcut executable."""
+        matching = []
+        for watched_path in watched_paths:
             try:
                 Path(exe).relative_to(watched_path)
+                matching.append(watched_path)
             except (ValueError, OSError):
                 continue
+
+        # Prefer the longest matching watched folder so nested scan roots behave predictably.
+        for watched_path in sorted(matching, key=lambda value: len(str(value)), reverse=True):
             root, _confidence = self._infer_game_root(exe, watched_path)
             if root:
-                suggested = self._canonical_path(root)
-                break
-        if not suggested:
-            start = self._canonical_path(start_dir) if start_dir else ""
-            if start:
-                try:
-                    Path(exe).relative_to(Path(start))
-                    suggested = start
-                except ValueError:
-                    pass
-        if not suggested:
-            suggested = str(Path(exe).parent) if exe else ""
-        ok, reason, suggested = self._validate_delete_target(suggested, exe)
-        return {"exePath": exe, "deletePath": suggested, "canDelete": ok, "reason": reason}
+                return self._canonical_path(root)
 
-    async def adjust_delete_path(self, current_path: str, exe_path: str, direction: str):
+        start = self._canonical_path(start_dir) if start_dir else ""
+        if start:
+            try:
+                Path(exe).relative_to(Path(start))
+                return start
+            except ValueError:
+                pass
+
+        return str(Path(exe).parent) if exe else ""
+
+    def _overlapping_shortcut_app_ids(self, target_path: str, all_items, exclude_app_id=None):
+        """Return non-utility shortcut AppIDs whose executable lives inside target_path."""
+        if not target_path:
+            return []
+        target = Path(self._canonical_path(target_path))
+        overlapping = set()
+        for item in all_items:
+            if item.get("utilityShortcut"):
+                continue
+            app_id = item.get("appId")
+            if app_id is None:
+                continue
+            if exclude_app_id is not None and int(app_id) == int(exclude_app_id):
+                continue
+            item_exe = self._canonical_path(item.get("exe", ""))
+            if not item_exe:
+                continue
+            try:
+                Path(item_exe).relative_to(target)
+                overlapping.add(int(app_id))
+            except (ValueError, OSError):
+                continue
+        return sorted(overlapping)
+
+    def _prepare_collection_cleanup_sync(self, app_ids):
+        wanted_ids = set()
+        if isinstance(app_ids, list):
+            for value in app_ids:
+                try:
+                    n = int(value)
+                    if n != 0:
+                        wanted_ids.add(n & 0xFFFFFFFF)
+                except (TypeError, ValueError):
+                    continue
+
+        if not wanted_ids:
+            return {"entries": [], "totalBytes": 0, "calculatedAt": int(time.time() * 1000)}
+
+        all_items = self._read_all_shortcuts(include_artwork=False)
+        matched = [
+            item
+            for item in all_items
+            if item.get("appId") is not None
+            and (int(item["appId"]) & 0xFFFFFFFF) in wanted_ids
+            and not item.get("utilityShortcut")
+        ]
+        if not matched:
+            return {"entries": [], "totalBytes": 0, "calculatedAt": int(time.time() * 1000)}
+
+        settings = self._load_settings()
+        watched_paths = [
+            Path(self._canonical_path(str(value)))
+            for value in settings.get("watchedFolders", [])
+            if value
+        ]
+
+        now = time.time()
+        entries = []
+        counted_roots = {}
+        with self._size_cache_lock:
+            cache = self._load_size_cache()
+            cache_entries = cache.setdefault("entries", {})
+            cache_changed = False
+
+            for item in matched:
+                exe = self._canonical_path(item.get("exe", ""))
+                suggested = self._suggest_delete_path(exe, item.get("startDir", ""), watched_paths)
+                ok, reason, delete_path = self._validate_delete_target(suggested, exe)
+                exists = bool(delete_path and os.path.isdir(delete_path))
+                size_bytes = 0
+                used_cache = False
+                if ok and exists:
+                    size_bytes, _checked_at, used_cache, changed = self._get_cached_folder_size(
+                        delete_path,
+                        cache_entries,
+                        now,
+                        force=False,
+                    )
+                    if changed:
+                        cache_changed = True
+                    counted_roots.setdefault(delete_path, size_bytes)
+
+                overlapping = (
+                    self._overlapping_shortcut_app_ids(delete_path, all_items, exclude_app_id=item["appId"])
+                    if delete_path
+                    else []
+                )
+                entries.append({
+                    "appId": int(item["appId"]),
+                    "name": item.get("name", "Unnamed shortcut"),
+                    "exe": exe or item.get("exe", ""),
+                    "startDir": item.get("startDir", ""),
+                    "deletePath": delete_path,
+                    "canDelete": bool(ok),
+                    "exists": exists,
+                    "reason": reason,
+                    "sizeBytes": size_bytes,
+                    "cached": used_cache,
+                    "overlappingAppIds": overlapping,
+                })
+
+            if cache_changed:
+                try:
+                    self._save_size_cache(cache)
+                except Exception as exc:
+                    decky.logger.warning("Could not save folder-size cache: %s", exc)
+
+        entries.sort(key=lambda entry: (entry["name"].lower(), entry["exe"].lower()))
+        return {
+            "entries": entries,
+            "totalBytes": sum(counted_roots.values()),
+            "calculatedAt": int(now * 1000),
+        }
+
+    async def prepare_collection_cleanup(self, app_ids):
+        return await asyncio.to_thread(self._prepare_collection_cleanup_sync, app_ids)
+
+    def _adjust_delete_path_sync(self, current_path: str, exe_path: str, direction: str, app_id=None):
         current = Path(self._canonical_path(current_path))
         exe = Path(self._canonical_path(exe_path))
         candidate = current
@@ -138,29 +304,110 @@ class Plugin:
                     candidate = current / rel.parts[0]
             except ValueError:
                 pass
-        ok, reason, normalized = self._validate_delete_target(str(candidate), str(exe))
-        return {"deletePath": normalized, "canDelete": ok, "reason": reason}
 
-    async def delete_game_directory(self, target_path: str, exe_path: str):
+        ok, reason, normalized = self._validate_delete_target(str(candidate), str(exe))
+        exists = bool(normalized and os.path.isdir(normalized))
+        size_bytes = 0
+        used_cache = False
+        now = time.time()
+        if ok and exists:
+            with self._size_cache_lock:
+                cache = self._load_size_cache()
+                cache_entries = cache.setdefault("entries", {})
+                size_bytes, _checked_at, used_cache, changed = self._get_cached_folder_size(
+                    normalized,
+                    cache_entries,
+                    now,
+                    force=False,
+                )
+                if changed:
+                    try:
+                        self._save_size_cache(cache)
+                    except Exception as exc:
+                        decky.logger.warning("Could not save folder-size cache: %s", exc)
+
+        all_items = self._read_all_shortcuts(include_artwork=False)
+        exclude_id = int(app_id) & 0xFFFFFFFF if app_id is not None else None
+        overlapping = (
+            self._overlapping_shortcut_app_ids(normalized, all_items, exclude_app_id=exclude_id)
+            if normalized
+            else []
+        )
+        return {
+            "deletePath": normalized,
+            "canDelete": bool(ok),
+            "exists": exists,
+            "reason": reason,
+            "sizeBytes": size_bytes,
+            "cached": used_cache,
+            "overlappingAppIds": overlapping,
+        }
+
+    async def adjust_delete_path(self, current_path: str, exe_path: str, direction: str, app_id=None):
+        return await asyncio.to_thread(self._adjust_delete_path_sync, current_path, exe_path, direction, app_id)
+
+    def _get_folder_delete_info_sync(self, folder_path: str, exe_path: str = ""):
+        ok, reason, normalized = self._validate_delete_target(folder_path, exe_path)
+        exists = bool(normalized and os.path.isdir(normalized))
+        size_bytes = 0
+        used_cache = False
+        now = time.time()
+        if ok and exists:
+            with self._size_cache_lock:
+                cache = self._load_size_cache()
+                cache_entries = cache.setdefault("entries", {})
+                size_bytes, _checked_at, used_cache, changed = self._get_cached_folder_size(
+                    normalized,
+                    cache_entries,
+                    now,
+                    force=False,
+                )
+                if changed:
+                    try:
+                        self._save_size_cache(cache)
+                    except Exception as exc:
+                        decky.logger.warning("Could not save folder-size cache: %s", exc)
+
+        all_items = self._read_all_shortcuts(include_artwork=False)
+        overlapping = self._overlapping_shortcut_app_ids(normalized, all_items) if normalized else []
+        return {
+            "deletePath": normalized,
+            "canDelete": bool(ok and exists),
+            "exists": exists,
+            "reason": reason or ("" if exists else "Folder is missing."),
+            "sizeBytes": size_bytes,
+            "cached": used_cache,
+            "overlappingAppIds": overlapping,
+        }
+
+    async def get_folder_delete_info(self, folder_path: str, exe_path: str = ""):
+        return await asyncio.to_thread(self._get_folder_delete_info_sync, folder_path, exe_path)
+
+    def _delete_game_directory_sync(self, target_path: str, exe_path: str):
         ok, reason, target = self._validate_delete_target(target_path, exe_path)
         if not ok:
             return {"success": False, "error": reason, "path": target}
         p = Path(target)
         if not p.exists():
+            self._invalidate_size_cache([target])
             return {"success": True, "path": target, "alreadyMissing": True}
         if not p.is_dir():
             return {"success": False, "error": "Deletion target is not a directory.", "path": target}
         try:
             shutil.rmtree(p)
+            self._invalidate_size_cache([target])
             return {"success": True, "path": target, "alreadyMissing": False}
         except Exception as exc:
             decky.logger.exception("Failed deleting game directory %s: %s", target, exc)
             return {"success": False, "error": str(exc), "path": target}
 
+    async def delete_game_directory(self, target_path: str, exe_path: str = ""):
+        return await asyncio.to_thread(self._delete_game_directory_sync, target_path, exe_path)
+
     async def get_settings(self):
         return self._load_settings()
 
-    async def save_settings(self, watched_folders, recursive_folder_scan: bool, ignored_executables=None, default_compat_tool: str = ""):
+    async def save_settings(self, watched_folders, ignored_executables=None, default_compat_tool: str = ""):
         if not isinstance(watched_folders, list):
             watched_folders = []
         cleaned = []
@@ -168,17 +415,18 @@ class Plugin:
             value = str(value or "").strip()
             if value and value not in cleaned:
                 cleaned.append(value)
+
         ignored = []
         if isinstance(ignored_executables, list):
             for value in ignored_executables:
-                value = self._canonical_path(str(value or ""))
-                if value and value not in ignored:
-                    ignored.append(value)
+                normalized = self._scan_path(str(value or ""))
+                if normalized and normalized not in ignored:
+                    ignored.append(normalized)
         else:
             ignored = self._load_settings().get("ignoredExecutables", [])
+
         settings = {
             "watchedFolders": cleaned,
-            "recursiveFolderScan": True,
             "ignoredExecutables": ignored,
             "defaultCompatTool": str(default_compat_tool or ""),
         }
@@ -187,10 +435,10 @@ class Plugin:
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(path)
-        return settings
+        return {**settings, "userHome": self._user_home()}
 
     def _steam_userdata_root(self) -> Path:
-        return Path(decky.DECKY_USER_HOME) / ".local" / "share" / "Steam" / "userdata"
+        return Path(self._user_home()) / ".local" / "share" / "Steam" / "userdata"
 
     def _candidate_shortcuts_files(self):
         root = self._steam_userdata_root()
@@ -253,8 +501,14 @@ class Plugin:
             return True
 
         browser_tokens = (
-            "google chrome", "chrome", "chromium", "microsoft edge",
-            "firefox", "brave", "vivaldi", "opera",
+            "google chrome",
+            "chrome",
+            "chromium",
+            "microsoft edge",
+            "firefox",
+            "brave",
+            "vivaldi",
+            "opera",
         )
         if any(token in lname for token in browser_tokens):
             return True
@@ -284,12 +538,26 @@ class Plugin:
         compact = stem.replace(" ", "").replace("_", "")
 
         exact = {
-            "python", "pythonw", "zsync",
-            "setup", "install", "installer", "uninstall", "uninstaller",
-            "notification", "payload", "exprotocol",
-            "unitycrashhandler", "unitycrashhandler32", "unitycrashhandler64",
-            "crashpadhandler", "crashreportclient",
-            "dxsetup", "vcredist", "vcredistx86", "vcredistx64",
+            "python",
+            "pythonw",
+            "zsync",
+            "setup",
+            "install",
+            "installer",
+            "uninstall",
+            "uninstaller",
+            "notification",
+            "payload",
+            "exprotocol",
+            "unitycrashhandler",
+            "unitycrashhandler32",
+            "unitycrashhandler64",
+            "crashpadhandler",
+            "crashreportclient",
+            "dxsetup",
+            "vcredist",
+            "vcredistx86",
+            "vcredistx64",
         }
         if compact in exact:
             return True
@@ -309,54 +577,6 @@ class Plugin:
             "crashpadhandler",
         )
         return any(stem.startswith(prefix) or compact.startswith(prefix.replace("_", "")) for prefix in prefixes)
-
-
-    def _looks_like_game_root(self, folder: Path) -> bool:
-        """Conservatively detect whether a folder itself looks like one game install root.
-
-        The same directory can be checked many times while scanning a parent that holds
-        many games, so cache the result for the lifetime of one scan. This avoids
-        repeatedly enumerating large directories on slow SD cards.
-        """
-        key = self._canonical_path(str(folder))
-        cache = getattr(self, "_game_root_marker_cache", None)
-        if cache is not None and key in cache:
-            return cache[key]
-
-        result = False
-        try:
-            if not folder.exists() or not folder.is_dir():
-                result = False
-            else:
-                entries = list(folder.iterdir())
-                names = {entry.name.lower() for entry in entries}
-
-                # Common engine/layout markers found at a game's install root.
-                if any(name in names for name in ("binaries", "engine", "content")):
-                    result = True
-                elif any(entry.is_dir() and entry.name.lower().endswith("_data") for entry in entries):
-                    result = True
-                else:
-                    # Common runtime files. Keep this intentionally narrow.
-                    for entry in entries:
-                        if not entry.is_file():
-                            continue
-                        name = entry.name.lower()
-                        if name in {"unityplayer.dll", "gameassembly.dll"}:
-                            result = True
-                            break
-                        if name.startswith("steam_api") and name.endswith(".dll"):
-                            result = True
-                            break
-                        if name.endswith(".pak"):
-                            result = True
-                            break
-        except (OSError, PermissionError):
-            result = False
-
-        if cache is not None:
-            cache[key] = result
-        return result
 
     def _infer_game_root(self, exe_path: str, watched_folder: Path):
         """Infer one game's root using path structure only.
@@ -380,8 +600,19 @@ class Plugin:
             return str(watched), "fallback"
 
         common_internal_dirs = {
-            "binaries", "binary", "bin", "engine", "content", "data",
-            "win64", "win32", "x64", "x86", "game", "redist", "tools"
+            "binaries",
+            "binary",
+            "bin",
+            "engine",
+            "content",
+            "data",
+            "win64",
+            "win32",
+            "x64",
+            "x86",
+            "game",
+            "redist",
+            "tools",
         }
         first = parts[0]
         if first.lower() in common_internal_dirs:
@@ -528,7 +759,28 @@ class Plugin:
                 return candidate
         return None
 
-    def _artwork_summary(self, appid, shortcuts_path: Path):
+    def _grid_stem_index(self, grid_dir: Path):
+        """Read grid directory once and return available lowercased artwork stems."""
+        stems = set()
+        if not grid_dir.exists() or not grid_dir.is_dir():
+            return stems
+        ext_set = set(self.ARTWORK_EXTENSIONS)
+        try:
+            with os.scandir(grid_dir) as entries:
+                for entry in entries:
+                    try:
+                        if not entry.is_file(follow_symlinks=True):
+                            continue
+                        stem, ext = os.path.splitext(entry.name)
+                        if ext.lower() in ext_set:
+                            stems.add(stem.lower())
+                    except OSError:
+                        continue
+        except (OSError, PermissionError):
+            pass
+        return stems
+
+    def _artwork_summary(self, appid, grid_stems):
         empty = {
             "capsule": False,
             "wide": False,
@@ -537,21 +789,19 @@ class Plugin:
             "icon": False,
             "count": 0,
         }
-        if not isinstance(appid, int):
+        if not isinstance(appid, int) or not grid_stems:
             return empty
 
-        grid_dir = shortcuts_path.parent / "grid"
         appid_text = str(appid & 0xFFFFFFFF)
         slots = {
-            "capsule": self._find_artwork_file(grid_dir, f"{appid_text}p"),
-            "wide": self._find_artwork_file(grid_dir, appid_text),
-            "hero": self._find_artwork_file(grid_dir, f"{appid_text}_hero"),
-            "logo": self._find_artwork_file(grid_dir, f"{appid_text}_logo"),
-            "icon": self._find_artwork_file(grid_dir, f"{appid_text}_icon"),
+            "capsule": f"{appid_text}p" in grid_stems,
+            "wide": appid_text in grid_stems,
+            "hero": f"{appid_text}_hero" in grid_stems,
+            "logo": f"{appid_text}_logo" in grid_stems,
+            "icon": f"{appid_text}_icon" in grid_stems,
         }
-        result = {key: value is not None for key, value in slots.items()}
-        result["count"] = sum(1 for value in slots.values() if value is not None)
-        return result
+        slots["count"] = sum(1 for found in slots.values() if found)
+        return slots
 
     def _all_grid_dirs(self):
         dirs = []
@@ -608,12 +858,14 @@ class Plugin:
                     decky.logger.warning("Artwork read failed for %s: %s", artwork, exc)
         return {"items": items}
 
-    def _read_shortcuts(self, path: Path):
+    def _read_shortcuts(self, path: Path, include_artwork: bool = False):
         data = self._parse_binary_vdf(path)
         shortcuts = data.get("shortcuts", {})
         items = []
         if not isinstance(shortcuts, dict):
             return items
+
+        grid_stems = self._grid_stem_index(path.parent / "grid") if include_artwork else None
 
         for key, sc in shortcuts.items():
             if not isinstance(sc, dict):
@@ -629,13 +881,11 @@ class Plugin:
                 appid = None
 
             launch_options = str(lower.get("launchoptions", ""))
-            artwork = self._artwork_summary(appid, path)
             utility_shortcut = self._is_utility_shortcut(name, exe, launch_options)
 
-            items.append({
+            entry = {
                 "key": str(key),
                 "appId": appid,
-                "artwork": artwork,
                 "name": name,
                 "exe": exe,
                 "startDir": self._normalize_exe(str(lower.get("startdir", ""))),
@@ -644,8 +894,29 @@ class Plugin:
                 "storageRoot": storage_root,
                 "utilityShortcut": utility_shortcut,
                 "shortcutsFile": str(path),
-            })
+            }
+            if include_artwork:
+                entry["artwork"] = self._artwork_summary(appid, grid_stems)
+            items.append(entry)
         return items
+
+    def _read_all_shortcuts(self, include_artwork: bool = False):
+        all_items = []
+        for path in self._candidate_shortcuts_files():
+            try:
+                all_items.extend(self._read_shortcuts(path, include_artwork=include_artwork))
+            except Exception as exc:
+                decky.logger.exception("Failed reading %s: %s", path, exc)
+
+        dedup = {}
+        for item in all_items:
+            dedup_key = (
+                f"appid:{item['appId']}"
+                if item.get("appId") is not None
+                else f"{item['shortcutsFile']}:{item['key']}"
+            )
+            dedup[dedup_key] = item
+        return list(dedup.values())
 
     def _duplicate_groups(self, items):
         groups = defaultdict(list)
@@ -668,6 +939,65 @@ class Plugin:
         result.sort(key=lambda group: (-group["count"], group["exe"].lower()))
         return result
 
+    def _attach_duplicate_roots(self, duplicate_groups, watched_folders):
+        watched = [Path(self._canonical_path(str(x))) for x in watched_folders if x]
+        for group in duplicate_groups:
+            exe = group.get("exe", "")
+            inferred = None
+            matching = []
+            for wf in watched:
+                try:
+                    Path(self._canonical_path(exe)).relative_to(wf)
+                    matching.append(wf)
+                except (ValueError, OSError):
+                    continue
+            for wf in sorted(matching, key=lambda x: len(str(x)), reverse=True):
+                inferred, _confidence = self._infer_game_root(exe, wf)
+                if inferred:
+                    break
+            group_root = self._canonical_path(inferred) if inferred else self._canonical_path(str(Path(exe).parent))
+            group["gameRoot"] = group_root
+            group["gameName"] = Path(group_root).name or Path(exe).stem
+
+    def _check_shortcuts_present_sync(self, app_ids):
+        wanted = set()
+        if isinstance(app_ids, list):
+            for value in app_ids:
+                try:
+                    wanted.add(int(value) & 0xFFFFFFFF)
+                except (TypeError, ValueError):
+                    continue
+        if not wanted:
+            return {"remaining": [], "allRemoved": True}
+        items = self._read_all_shortcuts(include_artwork=False)
+        present = {int(item["appId"]) & 0xFFFFFFFF for item in items if item.get("appId") is not None}
+        remaining = sorted(wanted & present)
+        return {"remaining": remaining, "allRemoved": len(remaining) == 0}
+
+    async def check_shortcuts_present(self, app_ids):
+        return await asyncio.to_thread(self._check_shortcuts_present_sync, app_ids)
+
+    def _get_shortcuts_snapshot_sync(self):
+        items = self._read_all_shortcuts(include_artwork=True)
+        visible_items = [item for item in items if not item.get("utilityShortcut")]
+        settings = self._load_settings()
+        duplicate_groups = self._duplicate_groups(items)
+        self._attach_duplicate_roots(duplicate_groups, settings.get("watchedFolders", []))
+        return {
+            "total": len(items),
+            "healthy": sum(1 for x in visible_items if x["status"] == "healthy"),
+            "missing": sum(1 for x in visible_items if x["status"] == "missing"),
+            "storageOffline": sum(1 for x in visible_items if x["status"] == "storage_offline"),
+            "invalid": sum(1 for x in visible_items if x["status"] == "invalid"),
+            "filteredUtilities": sum(1 for x in items if x.get("utilityShortcut")),
+            "duplicateGroups": duplicate_groups,
+            "duplicateShortcuts": sum(group["count"] - 1 for group in duplicate_groups),
+            "items": items,
+        }
+
+    async def get_shortcuts_snapshot(self):
+        return await asyncio.to_thread(self._get_shortcuts_snapshot_sync)
+
     def _scan_unregistered_exes(self, registered_exes, settings, cancel_event=None, scan_id=None):
         raw_folders = settings.get("watchedFolders", [])
         if not isinstance(raw_folders, list) or not raw_folders:
@@ -676,7 +1006,6 @@ class Plugin:
             # unpack (items, error, truncated, cancelled).
             return [], None, False, False
 
-        recursive = True
         # Discovery must be purely lexical. realpath()/stat on arbitrary
         # Downloads trees can block on broken links, FUSE mounts or stale media.
         registered_paths = [self._scan_path(path) for path in registered_exes if path]
@@ -767,12 +1096,6 @@ class Plugin:
                     truncated = True
 
             try:
-                # SteamOS SD/external libraries can contain symlinked directories.
-                # Walk them explicitly while tracking resolved directories so links are
-                # followed without allowing cycles. Permission failures are isolated to
-                # the affected directory instead of aborting the whole watched folder.
-                # (path, depth). Keep traversal bounded: normal game layouts are
-                # shallow, while accidental symlink/mount trees can become enormous.
                 pending = [(folder, 0)]
                 visited_dirs = set()
                 max_depth = 16
@@ -782,16 +1105,33 @@ class Plugin:
                 # Binaries, Win64, bin, Engine and *_Data are intentionally NOT
                 # skipped.
                 skip_dir_names = {
-                    # Large asset/cache trees.
-                    "paks", "movies", "screenshots", "logs", "log",
-                    "shadercache", "shader_cache", "deriveddatacache",
-                    "node_modules", "__pycache__", ".git", ".svn",
-                    "crashreports", "crashreport", "temp", "tmp",
-                    # Windows/Wine runtime trees frequently found under Downloads.
-                    # They contain thousands of helper EXEs but are not game roots.
-                    "windows", "system32", "syswow64", "winsxs",
-                    "programdata", "appdata", "microsoft.net", "assembly",
-                    "servicing", "installer", "fonts"
+                    "paks",
+                    "movies",
+                    "screenshots",
+                    "logs",
+                    "log",
+                    "shadercache",
+                    "shader_cache",
+                    "deriveddatacache",
+                    "node_modules",
+                    "__pycache__",
+                    ".git",
+                    ".svn",
+                    "crashreports",
+                    "crashreport",
+                    "temp",
+                    "tmp",
+                    "windows",
+                    "system32",
+                    "syswow64",
+                    "winsxs",
+                    "programdata",
+                    "appdata",
+                    "microsoft.net",
+                    "assembly",
+                    "servicing",
+                    "installer",
+                    "fonts",
                 }
                 while pending and not truncated and not (cancel_event is not None and cancel_event.is_set()):
                     current, depth = pending.pop()
@@ -814,9 +1154,6 @@ class Plugin:
                                     continue
                                 lname = name.lower()
                                 try:
-                                    # Fast path: only stat regular files when the
-                                    # filename can actually be a candidate. The old
-                                    # implementation called is_file() for every asset.
                                     # Never resolve file symlinks during discovery. A broken
                                     # or remote symlink can block in stat()/realpath() and cannot
                                     # be interrupted cleanly from a Python thread.
@@ -830,9 +1167,6 @@ class Plugin:
                                                 break
                                         continue
 
-                                    # Everything else only needs a directory check.
-                                    # DirEntry usually answers this from d_type without
-                                    # an extra filesystem stat, which matters on SD.
                                     if lname in skip_dir_names or depth >= max_depth:
                                         continue
 
@@ -863,7 +1197,6 @@ class Plugin:
         cancelled = bool(cancel_event is not None and cancel_event.is_set())
         return discovered, "; ".join(errors) if errors else None, truncated, cancelled
 
-
     def _size_cache_file(self) -> Path:
         return Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "folder_sizes.json"
 
@@ -886,6 +1219,28 @@ class Plugin:
         tmp.write_text(json.dumps(cache, ensure_ascii=True, separators=(",", ":")), encoding="utf-8")
         tmp.replace(path)
 
+    def _invalidate_size_cache(self, paths):
+        normalized = [self._canonical_path(p) for p in paths if p]
+        if not normalized:
+            return
+        with self._size_cache_lock:
+            cache = self._load_size_cache()
+            entries = cache.get("entries", {})
+            if not entries:
+                return
+            removed = False
+            for key in list(entries):
+                for target in normalized:
+                    if key == target or key.startswith(target + os.sep):
+                        del entries[key]
+                        removed = True
+                        break
+            if removed:
+                try:
+                    self._save_size_cache(cache)
+                except Exception as exc:
+                    decky.logger.warning("Could not save invalidated folder-size cache: %s", exc)
+
     def _folder_size_sync(self, root: str) -> int:
         total = 0
         stack = [root]
@@ -907,43 +1262,33 @@ class Plugin:
                 continue
         return total
 
+    def _get_cached_folder_size(self, root: str, cache_entries: dict, now: float, force: bool = False):
+        cached = cache_entries.get(root, {})
+        cache_age = now - float(cached.get("checkedAt") or 0)
+        use_cache = (
+            not force
+            and isinstance(cached.get("sizeBytes"), int)
+            and cache_age >= 0
+            and cache_age < self.SIZE_CACHE_TTL_SECONDS
+        )
+        if use_cache:
+            return int(cached["sizeBytes"]), float(cached.get("checkedAt") or now), True, False
+        size_bytes = self._folder_size_sync(root)
+        cache_entries[root] = {"sizeBytes": size_bytes, "checkedAt": now}
+        return size_bytes, now, False, True
+
     def _storage_game_root(self, item, watched):
         exe = self._canonical_path(item.get("exe", ""))
         if not exe:
             return ""
-        matching = []
-        for folder in watched:
-            try:
-                Path(exe).relative_to(folder)
-                matching.append(folder)
-            except (ValueError, OSError):
-                continue
-        for folder in sorted(matching, key=lambda value: len(str(value)), reverse=True):
-            root, _confidence = self._infer_game_root(exe, folder)
-            if root:
-                return self._canonical_path(root)
-        start_dir = self._canonical_path(item.get("startDir", ""))
-        if start_dir and os.path.isdir(start_dir):
-            try:
-                Path(exe).relative_to(Path(start_dir))
-                return start_dir
-            except (ValueError, OSError):
-                pass
-        return self._canonical_path(str(Path(exe).parent))
+        return self._suggest_delete_path(exe, item.get("startDir", ""), watched)
 
     def _library_storage_sync(self, force=False):
-        all_items = []
-        for path in self._candidate_shortcuts_files():
-            try:
-                all_items.extend(self._read_shortcuts(path))
-            except Exception as exc:
-                decky.logger.exception("Failed reading %s for storage view: %s", path, exc)
-
-        dedup = {}
-        for item in all_items:
-            key = f"appid:{item['appId']}" if item.get("appId") is not None else f"{item.get('shortcutsFile','')}:{item.get('key','')}"
-            dedup[key] = item
-        items = [item for item in dedup.values() if not item.get("utilityShortcut") and item.get("exe")]
+        items = [
+            item
+            for item in self._read_all_shortcuts(include_artwork=False)
+            if not item.get("utilityShortcut") and item.get("exe")
+        ]
 
         settings = self._load_settings()
         watched = [Path(self._canonical_path(str(value))) for value in settings.get("watchedFolders", []) if value]
@@ -965,59 +1310,60 @@ class Plugin:
             if item.get("name"):
                 group["names"].append(str(item["name"]))
 
-        cache = self._load_size_cache()
-        cache_entries = cache.setdefault("entries", {})
         now = time.time()
         result = []
-        cache_changed = False
-        for root, group in grouped.items():
-            exists = os.path.isdir(root)
-            cached = cache_entries.get(root, {})
-            cache_age = now - float(cached.get("checkedAt") or 0)
-            use_cache = (
-                not force
-                and exists
-                and isinstance(cached.get("sizeBytes"), int)
-                and cache_age >= 0
-                and cache_age < self.SIZE_CACHE_TTL_SECONDS
-            )
-            if use_cache:
-                size_bytes = int(cached["sizeBytes"])
-                checked_at = float(cached.get("checkedAt") or now)
-            else:
-                size_bytes = self._folder_size_sync(root) if exists else 0
-                checked_at = now
-                cache_entries[root] = {"sizeBytes": size_bytes, "checkedAt": checked_at}
-                cache_changed = True
+        with self._size_cache_lock:
+            cache = self._load_size_cache()
+            cache_entries = cache.setdefault("entries", {})
+            cache_changed = False
+            for root, group in grouped.items():
+                exists = os.path.isdir(root)
+                if exists:
+                    size_bytes, checked_at, use_cache, changed = self._get_cached_folder_size(
+                        root,
+                        cache_entries,
+                        now,
+                        force=force,
+                    )
+                    if changed:
+                        cache_changed = True
+                else:
+                    size_bytes = 0
+                    checked_at = now
+                    use_cache = False
+                    if root in cache_entries:
+                        del cache_entries[root]
+                        cache_changed = True
 
-            ok, reason, safe_root = self._validate_delete_target(root, group["exe"])
-            names = list(dict.fromkeys(group["names"]))
-            result.append({
-                "root": safe_root or root,
-                "name": names[0] if len(names) == 1 else group["name"],
-                "sizeBytes": size_bytes,
-                "appIds": list(dict.fromkeys(group["appIds"])),
-                "shortcutCount": len(set(group["appIds"])),
-                "exe": self._canonical_path(group["exe"]),
-                "startDir": group["startDir"],
-                "exists": exists,
-                "canDelete": bool(ok and exists),
-                "reason": reason or ("" if exists else "Game folder is missing."),
-                "cached": bool(use_cache),
-                "storageRoot": self._storage_root(root) or "",
-                "checkedAt": int(checked_at * 1000),
-            })
+                ok, reason, safe_root = self._validate_delete_target(root, group["exe"])
+                names = list(dict.fromkeys(group["names"]))
+                app_ids = list(dict.fromkeys(group["appIds"]))
+                result.append({
+                    "root": safe_root or root,
+                    "name": names[0] if len(names) == 1 else group["name"],
+                    "sizeBytes": size_bytes,
+                    "appIds": app_ids,
+                    "shortcutCount": len(app_ids),
+                    "exe": self._canonical_path(group["exe"]),
+                    "startDir": group["startDir"],
+                    "exists": exists,
+                    "canDelete": bool(ok and exists),
+                    "reason": reason or ("" if exists else "Game folder is missing."),
+                    "cached": bool(use_cache),
+                    "storageRoot": self._storage_root(root) or "",
+                    "checkedAt": int(checked_at * 1000),
+                })
 
-        live_roots = set(grouped)
-        for key in list(cache_entries):
-            if key not in live_roots and now - float(cache_entries[key].get("checkedAt") or 0) > 7 * 24 * 60 * 60:
-                del cache_entries[key]
-                cache_changed = True
-        if cache_changed:
-            try:
-                self._save_size_cache(cache)
-            except Exception as exc:
-                decky.logger.warning("Could not save folder-size cache: %s", exc)
+            live_roots = set(grouped)
+            for key in list(cache_entries):
+                if key not in live_roots and now - float(cache_entries[key].get("checkedAt") or 0) > 7 * 24 * 60 * 60:
+                    del cache_entries[key]
+                    cache_changed = True
+            if cache_changed:
+                try:
+                    self._save_size_cache(cache)
+                except Exception as exc:
+                    decky.logger.warning("Could not save folder-size cache: %s", exc)
 
         result.sort(key=lambda item: (-item["sizeBytes"], item["name"].lower(), item["root"].lower()))
         return {
@@ -1030,11 +1376,10 @@ class Plugin:
     async def get_library_storage(self, force: bool = False):
         return await asyncio.to_thread(self._library_storage_sync, bool(force))
 
-    async def list_directories(self, path: str):
-        """Return browsable child folders for the in-QAM folder browser."""
+    def _list_directories_sync(self, path: str):
         requested = str(path or "").strip()
         if not requested:
-            requested = "/home/deck"
+            requested = self._user_home()
 
         try:
             current = Path(os.path.realpath(os.path.expanduser(requested)))
@@ -1083,41 +1428,21 @@ class Plugin:
                 "error": f"Folder browser failed: {exc}",
             }
 
-    def _record_scan_checkpoint(self, scan_id, label, detail=""):
-        if scan_id is None:
-            return
-        now = time.time()
-        with self._scan_state_lock:
-            if self._scan_state.get("scanId") != scan_id:
-                return
-            seq = int(self._scan_state.get("checkpointSeq") or 0) + 1
-            started = float(self._scan_state.get("startedAt") or now)
-            entry = {
-                "seq": seq,
-                "label": str(label),
-                "detail": str(detail or ""),
-                "atMs": max(0, int((now - started) * 1000)),
-            }
-            history = list(self._scan_state.get("checkpointHistory") or [])
-            history.append(entry)
-            if len(history) > 12:
-                history = history[-12:]
-            self._scan_state["checkpointSeq"] = seq
-            self._scan_state["lastCheckpoint"] = entry
-            self._scan_state["checkpointHistory"] = history
-            self._scan_state["lastUpdateAt"] = now
+    async def list_directories(self, path: str):
+        """Return browsable child folders for the in-QAM folder browser."""
+        return await asyncio.to_thread(self._list_directories_sync, path)
 
     def _scan_shortcuts_sync(self, cancel_event=None, scan_id=None):
-        def set_phase(phase, detail="", current_folder=None, root_folder=None, **extra):
+        def set_phase(phase, detail="", current_folder=None, root_folder=None):
             if scan_id is None:
                 return
             with self._scan_state_lock:
                 if self._scan_state.get("scanId") != scan_id:
                     return
                 now = time.time()
-                phase_changed = self._scan_state.get("phase") != phase
-                if phase_changed:
+                if self._scan_state.get("phase") != phase:
                     self._scan_state["phaseStartedAt"] = now
+                    decky.logger.debug("Scan #%s phase -> %s (%s)", scan_id, phase, detail)
                 payload = {
                     "phase": phase,
                     "phaseDetail": str(detail or ""),
@@ -1127,29 +1452,19 @@ class Plugin:
                     payload["currentFolder"] = str(current_folder)
                 if root_folder is not None:
                     payload["rootFolder"] = str(root_folder)
-                payload.update(extra)
                 self._scan_state.update(payload)
-                if phase_changed:
-                    seq = int(self._scan_state.get("checkpointSeq") or 0) + 1
-                    started = float(self._scan_state.get("startedAt") or now)
-                    entry = {"seq": seq, "label": f"phase:{phase}", "detail": str(detail or ""), "atMs": max(0, int((now - started) * 1000))}
-                    history = list(self._scan_state.get("checkpointHistory") or [])
-                    history.append(entry)
-                    self._scan_state["checkpointSeq"] = seq
-                    self._scan_state["lastCheckpoint"] = entry
-                    self._scan_state["checkpointHistory"] = history[-12:]
 
         set_phase("shortcut_files", "locating shortcuts.vdf")
         files = self._candidate_shortcuts_files()
-        set_phase("read_shortcuts", f"{len(files)} shortcuts.vdf file(s)", shortcutFiles=len(files))
+        set_phase("read_shortcuts", f"{len(files)} shortcuts.vdf file(s)")
         all_items = []
         for path in files:
             try:
-                all_items.extend(self._read_shortcuts(path))
+                all_items.extend(self._read_shortcuts(path, include_artwork=True))
             except Exception as exc:
                 decky.logger.exception("Failed reading %s: %s", path, exc)
 
-        set_phase("dedup_shortcuts", f"{len(all_items)} raw shortcut item(s)", shortcutItems=len(all_items))
+        set_phase("dedup_shortcuts", f"{len(all_items)} raw shortcut item(s)")
         dedup = {}
         for item in all_items:
             dedup_key = (
@@ -1161,49 +1476,45 @@ class Plugin:
 
         items = list(dedup.values())
         visible_items = [item for item in items if not item.get("utilityShortcut")]
-        set_phase("load_settings", f"{len(items)} unique shortcut(s)", shortcutItems=len(items))
+        set_phase("load_settings", f"{len(items)} unique shortcut(s)")
         settings = self._load_settings()
+
         set_phase("duplicate_groups", "grouping duplicate shortcuts")
         duplicate_groups = self._duplicate_groups(items)
-        set_phase("duplicate_roots", f"{len(duplicate_groups)} duplicate group(s)", duplicateGroups=len(duplicate_groups))
-        watched = [Path(self._canonical_path(str(x))) for x in settings.get("watchedFolders", []) if x]
-        for group in duplicate_groups:
-            exe = group.get("exe", "")
-            inferred = None
-            # Prefer the longest matching watched folder so nested scan roots behave predictably.
-            matching = []
-            for wf in watched:
-                try:
-                    Path(self._canonical_path(exe)).relative_to(wf)
-                    matching.append(wf)
-                except (ValueError, OSError):
-                    continue
-            for wf in sorted(matching, key=lambda x: len(str(x)), reverse=True):
-                inferred, _confidence = self._infer_game_root(exe, wf)
-                if inferred:
-                    break
-            group_root = self._canonical_path(inferred) if inferred else self._canonical_path(str(Path(exe).parent))
-            group["gameRoot"] = group_root
-            group["gameName"] = Path(group_root).name or Path(exe).stem
+        set_phase("duplicate_roots", f"{len(duplicate_groups)} duplicate group(s)")
+        self._attach_duplicate_roots(duplicate_groups, settings.get("watchedFolders", []))
+
         watched_folders = [str(x) for x in settings.get("watchedFolders", []) if x]
-        set_phase("prepare_folder_scan", f"{len(watched_folders)} watched folder(s)", root_folder=(watched_folders[0] if watched_folders else ""))
+        set_phase(
+            "prepare_folder_scan",
+            f"{len(watched_folders)} watched folder(s)",
+            root_folder=(watched_folders[0] if watched_folders else ""),
+        )
         unregistered, folder_error, truncated, scan_cancelled = self._scan_unregistered_exes(
             [item.get("exe", "") for item in items],
             settings,
             cancel_event,
             scan_id,
         )
-        # Paths emitted by _scan_unregistered_exes are already canonical. Avoid
-        # resolving every result again here; on removable media realpath() can be
-        # surprisingly expensive and made large scans appear to hang after walking
-        # had already finished.
-        self._record_scan_checkpoint(scan_id, "worker:folder-scan-returned", f"unregistered={len(unregistered)} cancelled={scan_cancelled}")
-        set_phase("filter_ignored", f"{len(unregistered)} discovered EXE(s)", unregisteredFound=len(unregistered))
-        ignored_set = {self._canonical_path(x) for x in settings.get("ignoredExecutables", []) if x}
+
+        set_phase("filter_ignored", f"{len(unregistered)} discovered EXE(s)")
+        # Match both lexical (_scan_path) and canonical (_canonical_path) paths so
+        # symlinked watched folders and legacy settings.json entries both match.
+        ignored_set = set()
+        for raw_ignored in settings.get("ignoredExecutables", []):
+            if not raw_ignored:
+                continue
+            lexical = self._scan_path(raw_ignored)
+            if lexical:
+                ignored_set.add(lexical)
+            canonical = self._canonical_path(raw_ignored)
+            if canonical:
+                ignored_set.add(canonical)
+
         ignored = [x for x in unregistered if x.get("path", "") in ignored_set]
         unregistered = [x for x in unregistered if x.get("path", "") not in ignored_set]
-        set_phase("build_result", f"{len(unregistered)} unregistered / {len(ignored)} ignored", unregisteredFound=len(unregistered))
-        self._record_scan_checkpoint(scan_id, "worker:result-build-start", f"unregistered={len(unregistered)} ignored={len(ignored)}")
+
+        set_phase("build_result", f"{len(unregistered)} unregistered / {len(ignored)} ignored")
         result = {
             "total": len(items),
             "healthy": sum(1 for x in visible_items if x["status"] == "healthy"),
@@ -1221,9 +1532,7 @@ class Plugin:
             "scanCancelled": scan_cancelled,
             "items": items,
         }
-        self._record_scan_checkpoint(scan_id, "worker:result-build-done", f"items={len(items)}")
-        set_phase("returning", "worker return imminent")
-        self._record_scan_checkpoint(scan_id, "worker:return-imminent", "about to return ScanResult from worker thread")
+        set_phase("returning", "scan complete")
         return result
 
     async def start_scan(self):
@@ -1247,58 +1556,49 @@ class Plugin:
             self._last_scan_result_id = scan_id
             self._last_scan_error = None
             self._scan_state = {
-                "active": True, "scanId": scan_id, "currentFolder": "",
-                "rootFolder": "", "visitedFolders": 0, "foundExes": 0,
-                "phase": "starting", "phaseDetail": "background scan started",
-                "startedAt": now, "phaseStartedAt": now, "lastUpdateAt": now,
-                "stopRequested": False, "resultReady": False, "resultError": None,
-                "checkpointSeq": 0, "lastCheckpoint": None, "checkpointHistory": [],
-                "workerThreadAlive": False, "futureResolved": False, "resultStored": False,
+                "active": True,
+                "scanId": scan_id,
+                "currentFolder": "",
+                "rootFolder": "",
+                "visitedFolders": 0,
+                "foundExes": 0,
+                "phase": "starting",
+                "phaseDetail": "background scan started",
+                "startedAt": now,
+                "phaseStartedAt": now,
+                "lastUpdateAt": now,
+                "stopRequested": False,
+                "resultReady": False,
+                "resultError": None,
             }
         task = asyncio.create_task(self._run_scan_background(cancel_event, scan_id))
         self._active_scan_task = task
         return {"success": True, "scanId": scan_id}
 
     async def _run_scan_background(self, cancel_event, scan_id):
-        self._record_scan_checkpoint(scan_id, "async:before-to-thread", "about to await worker thread")
-        with self._scan_state_lock:
-            if self._scan_state.get("scanId") == scan_id:
-                self._scan_state["workerThreadAlive"] = True
         try:
             result = await asyncio.to_thread(self._scan_shortcuts_sync, cancel_event, scan_id)
-            self._record_scan_checkpoint(scan_id, "async:to-thread-returned", "worker future resolved")
-            with self._scan_state_lock:
-                if self._scan_state.get("scanId") == scan_id:
-                    self._scan_state["workerThreadAlive"] = False
-                    self._scan_state["futureResolved"] = True
-            self._record_scan_checkpoint(scan_id, "async:before-result-store", "storing ScanResult on plugin object")
             with self._scan_state_lock:
                 if self._scan_state.get("scanId") == scan_id:
                     self._last_scan_result = result
                     self._last_scan_result_id = scan_id
                     self._last_scan_error = None
                     self._scan_state["resultReady"] = True
-                    self._scan_state["resultStored"] = True
                     self._scan_state["resultError"] = None
-                    self._scan_state["phaseDetail"] = "result stored; waiting for UI fetch"
+                    self._scan_state["phaseDetail"] = "result ready"
                     self._scan_state["lastUpdateAt"] = time.time()
-            self._record_scan_checkpoint(scan_id, "async:result-stored", "resultReady=true")
         except Exception as exc:
             decky.logger.exception("Background scan failed: %s", exc)
-            self._record_scan_checkpoint(scan_id, "async:exception", str(exc))
             with self._scan_state_lock:
                 if self._scan_state.get("scanId") == scan_id:
                     self._last_scan_result = None
                     self._last_scan_result_id = scan_id
                     self._last_scan_error = str(exc)
-                    self._scan_state["workerThreadAlive"] = False
-                    self._scan_state["futureResolved"] = True
                     self._scan_state["resultReady"] = False
                     self._scan_state["resultError"] = str(exc)
                     self._scan_state["phaseDetail"] = f"scan failed: {exc}"
                     self._scan_state["lastUpdateAt"] = time.time()
         finally:
-            self._record_scan_checkpoint(scan_id, "async:finally-enter", "background task finalizing")
             with self._scan_state_lock:
                 if self._scan_state.get("scanId") == scan_id:
                     self._scan_state["active"] = False
@@ -1309,37 +1609,15 @@ class Plugin:
                     self._active_scan_event = None
                 if getattr(self, "_active_scan_task", None) is asyncio.current_task():
                     self._active_scan_task = None
-            self._record_scan_checkpoint(scan_id, "async:finally-exit", "background task finalized")
-
-    async def get_scan_result(self, scan_id):
-        wanted = int(scan_id)
-        self._record_scan_checkpoint(wanted, "rpc:get-result-enter", "get_scan_result RPC entered")
-        with self._scan_state_lock:
-            result_id = self._last_scan_result_id
-            result_error = self._last_scan_error
-            result = self._last_scan_result
-        self._record_scan_checkpoint(wanted, "rpc:get-result-lock-exit", f"result_id={result_id}; has_result={result is not None}")
-        if result_id != wanted:
-            envelope = {"ready": False, "scanId": wanted, "result": None, "error": None}
-        elif result_error:
-            envelope = {"ready": False, "scanId": wanted, "result": None, "error": result_error}
-        elif result is None:
-            envelope = {"ready": False, "scanId": wanted, "result": None, "error": None}
-        else:
-            envelope = {"ready": True, "scanId": wanted, "result": result, "error": None}
-        self._record_scan_checkpoint(wanted, "rpc:get-result-return", f"ready={envelope['ready']}; returning envelope")
-        return envelope
 
     async def get_scan_result_json(self, scan_id):
         """Return the completed scan as one pre-serialized JSON string.
 
         Decky's Python bridge can stall while recursively serializing a large nested
         ScanResult object even after this coroutine has returned. Serializing here
-        keeps the bridge payload to a single primitive string and also gives us a
-        precise checkpoint if JSON encoding itself ever fails.
+        keeps the bridge payload to a single primitive string.
         """
         wanted = int(scan_id)
-        self._record_scan_checkpoint(wanted, "rpc-json:enter", "get_scan_result_json RPC entered")
         with self._scan_state_lock:
             result_id = self._last_scan_result_id
             result_error = self._last_scan_error
@@ -1352,26 +1630,20 @@ class Plugin:
             envelope = {"ready": False, "scanId": wanted, "result": None, "error": None}
         else:
             envelope = {"ready": True, "scanId": wanted, "result": result, "error": None}
-        self._record_scan_checkpoint(wanted, "rpc-json:encode-start", f"ready={envelope['ready']}")
         try:
             # File names on Linux may contain undecodable byte sequences. Python
             # represents those with surrogateescape code points; ensure_ascii=False
             # can then fail when the bridge encodes the JSON string as UTF-8.
             # ASCII-escaped JSON is safe for arbitrary filesystem names and the
             # frontend's JSON.parse() restores ordinary Unicode transparently.
-            payload = json.dumps(
+            return json.dumps(
                 envelope,
                 ensure_ascii=True,
                 separators=(",", ":"),
                 default=str,
             )
-            payload_bytes = len(payload.encode("ascii"))
-            self._record_scan_checkpoint(wanted, "rpc-json:encoded", f"payload={payload_bytes} bytes")
-            return payload
         except Exception as exc:
-            # Never let result serialization surface as an opaque Decky Python
-            # exception. Return a small, guaranteed-safe JSON error envelope.
-            self._record_scan_checkpoint(wanted, "rpc-json:encode-error", repr(exc))
+            decky.logger.exception("Scan result serialization failed: %s", exc)
             safe_error = {
                 "ready": False,
                 "scanId": wanted,
@@ -1380,48 +1652,14 @@ class Plugin:
             }
             return json.dumps(safe_error, ensure_ascii=True, separators=(",", ":"), default=str)
 
-    async def scan_shortcuts(self):
-        # Every scan owns its own cancellation token. A later scan must never
-        # clear/reuse an older worker's token, otherwise a cancelled SD-card
-        # traversal can resume in the background.
-        cancel_event = threading.Event()
-        with self._scan_state_lock:
-            self._scan_sequence += 1
-            scan_id = self._scan_sequence
-            previous = self._active_scan_event
-            if previous is not None:
-                previous.set()
-            self._active_scan_event = cancel_event
-            now = time.time()
-            self._scan_state = {
-                "active": True, "scanId": scan_id, "currentFolder": "",
-                "rootFolder": "", "visitedFolders": 0, "foundExes": 0,
-                "phase": "starting", "phaseDetail": "starting scan",
-                "startedAt": now, "phaseStartedAt": now, "lastUpdateAt": now,
-                "stopRequested": False,
-            }
-        try:
-            return await asyncio.to_thread(self._scan_shortcuts_sync, cancel_event, scan_id)
-        finally:
-            with self._scan_state_lock:
-                if self._scan_state.get("scanId") == scan_id:
-                    self._scan_state["active"] = False
-                    self._scan_state["currentFolder"] = ""
-                    self._scan_state["phase"] = "idle"
-                    self._scan_state["phaseDetail"] = "scan worker finished"
-                    self._scan_state["lastUpdateAt"] = time.time()
-                if self._active_scan_event is cancel_event:
-                    self._active_scan_event = None
-
     async def stop_scan(self):
         with self._scan_state_lock:
             event = self._active_scan_event
         if event is not None:
             event.set()
-            self._record_scan_checkpoint(self._scan_state.get("scanId"), "ui:stop-request", "stop_scan RPC received")
             with self._scan_state_lock:
                 self._scan_state["stopRequested"] = True
-                self._scan_state["phaseDetail"] = "stop requested; waiting for worker checkpoint"
+                self._scan_state["phaseDetail"] = "stop requested"
                 self._scan_state["lastUpdateAt"] = time.time()
         return {"success": True}
 
@@ -1454,16 +1692,12 @@ class Plugin:
         return {"success": True, "files": created}
 
     async def _main(self):
-        self._scan_state_lock = threading.Lock()
-        self._active_scan_event = None
-        self._active_scan_task = None
-        self._scan_sequence = 0
-        self._last_scan_result = None
-        self._last_scan_result_id = 0
-        self._last_scan_error = None
-        now = time.time()
-        self._scan_state = {"active": False, "scanId": 0, "currentFolder": "", "rootFolder": "", "visitedFolders": 0, "foundExes": 0, "phase": "idle", "phaseDetail": "", "startedAt": now, "phaseStartedAt": now, "lastUpdateAt": now, "stopRequested": False, "resultReady": False, "resultError": None, "checkpointSeq": 0, "lastCheckpoint": None, "checkpointHistory": [], "workerThreadAlive": False, "futureResolved": False, "resultStored": False}
+        self._init_runtime_state()
         decky.logger.info("Library Doctor loaded")
 
     async def _unload(self):
+        with self._scan_state_lock:
+            event = self._active_scan_event
+        if event is not None:
+            event.set()
         decky.logger.info("Library Doctor unloaded")

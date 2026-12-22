@@ -1,6 +1,6 @@
 {
   "name": "decky-library-doctor",
-  "version": "0.19.1",
+  "version": "0.20.0",
   "description": "Library Doctor: manage large non-Steam libraries, storage usage, orphan folders, shortcuts and cleanup on Steam Deck.",
   "type": "module",
   "scripts": {
