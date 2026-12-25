@@ -52,6 +52,7 @@ export type DuplicateGroup = {
 
 export type UnregisteredExecutable = {
   name: string;
+  suggestedName?: string;
   path: string;
   relativePath: string;
   rootFolder: string;
@@ -71,6 +72,8 @@ export type Settings = {
   watchedFolders: string[];
   ignoredExecutables: string[];
   defaultCompatTool: string;
+  autoAddCollectionId?: string;
+  cleanArtworkOnDelete?: boolean;
   userHome?: string;
 };
 
@@ -115,6 +118,41 @@ export type ShortcutsSnapshot = {
   items: ShortcutItem[];
 };
 
+export type OrphanArtworkFile = {
+  path: string;
+  name: string;
+  appId: number;
+  sizeBytes: number;
+};
+
+export type OrphanArtworkSummary = {
+  count: number;
+  totalBytes: number;
+  files: OrphanArtworkFile[];
+};
+
+export type BackupSummary = {
+  filename: string;
+  createdAt: number;
+  sizeBytes: number;
+  shortcutCount: number;
+};
+
+export type BackupShortcutEntry = {
+  appId?: number;
+  name: string;
+  exe: string;
+  startDir: string;
+  launchOptions: string;
+  existsOnDisk: boolean;
+};
+
+export type SuggestedFolder = {
+  name: string;
+  path: string;
+  isRemovable: boolean;
+};
+
 export type ScanResult = ShortcutsSnapshot & {
   scanCancelled?: boolean;
   unregisteredExecutables: UnregisteredExecutable[];
@@ -122,6 +160,7 @@ export type ScanResult = ShortcutsSnapshot & {
   watchedFolders: string[];
   folderScanError?: string | null;
   folderScanTruncated: boolean;
+  orphanArtwork?: OrphanArtworkSummary;
 };
 
 export type FolderEntry = {

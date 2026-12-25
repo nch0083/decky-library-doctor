@@ -1,6 +1,7 @@
-import { DialogButton, Focusable, GamepadButton } from "@decky/ui";
+import { DialogButton, Focusable, GamepadButton, TextField } from "@decky/ui";
 import { useState, type CSSProperties, type ReactNode } from "react";
-import { FaCog } from "react-icons/fa";
+import { FaCog, FaSearch, FaTimes } from "react-icons/fa";
+import { tr } from "../i18n";
 import {
   actionBackgrounds,
   actionBorders,
@@ -339,3 +340,43 @@ export function DirectionalNavZone({
     </Focusable>
   );
 }
+
+export function QuickSearchInput({
+  value,
+  onChange,
+  placeholder,
+}: {
+  value: string;
+  onChange: (next: string) => void;
+  placeholder?: string;
+}) {
+  return (
+    <DirectionalNavZone
+      orientation="horizontal"
+      style={{
+        display: "flex",
+        alignItems: "center",
+        gap: "6px",
+        marginTop: "6px",
+        padding: "0 2px",
+        width: "100%",
+        boxSizing: "border-box",
+      }}
+    >
+      <FaSearch style={{ fontSize: "11px", opacity: 0.55, flex: "0 0 auto" }} />
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <TextField
+          value={value}
+          placeholder={placeholder ?? tr("searchPlaceholder")}
+          onChange={(e) => onChange(e?.target?.value ?? "")}
+        />
+      </div>
+      {value && (
+        <CompactIconButton label={tr("clearSelection")} tone="neutral" onClick={() => onChange("")}>
+          <FaTimes />
+        </CompactIconButton>
+      )}
+    </DirectionalNavZone>
+  );
+}
+

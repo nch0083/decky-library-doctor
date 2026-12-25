@@ -273,6 +273,117 @@ class LibraryDoctorBackendTests(unittest.TestCase):
         self.assertEqual(info["sizeBytes"], 4321)
         self.assertEqual(info["overlappingAppIds"], [])
 
+    def test_incremental_scan_index_smart_name_and_force_full(self):
+        asyncio.run(self.plugin.save_settings([str(self.games_dir)], [], ""))
+        _, exe_path = self._create_game("Hollow Knight/Binaries/Win64", "HollowKnight-Win64-Shipping.exe", 512)
+        self._write_vdf([])
+
+        res1 = self.plugin._scan_shortcuts_sync(force_full=False)
+        self.assertEqual(len(res1["unregisteredExecutables"]), 1)
+        entry = res1["unregisteredExecutables"][0]
+        self.assertEqual(entry["suggestedName"], "Hollow Knight")
+        self.assertEqual(entry["path"], str(exe_path))
+        self.assertTrue(self.plugin._scan_index_file().exists())
+
+        walk_calls = 0
+        orig_walk = self.plugin._walk_subtree_exes
+
+        def spy_walk(*args, **kwargs):
+            nonlocal walk_calls
+            walk_calls += 1
+            return orig_walk(*args, **kwargs)
+
+        self.plugin._walk_subtree_exes = spy_walk
+        try:
+            # Second scan with unchanged mtime_ns should hit scan_index without walking subtree
+            res2 = self.plugin._scan_shortcuts_sync(force_full=False)
+            self.assertEqual(walk_calls, 0)
+            self.assertEqual(len(res2["unregisteredExecutables"]), 1)
+
+            # force_full=True bypasses scan_index and walks subtree again
+            res3 = self.plugin._scan_shortcuts_sync(force_full=True)
+            self.assertEqual(walk_calls, 1)
+            self.assertEqual(len(res3["unregisteredExecutables"]), 1)
+        finally:
+            self.plugin._walk_subtree_exes = orig_walk
+
+    def test_orphan_artwork_detection_protects_official_steam_apps(self):
+        live_id = 0x80000100
+        dead_id = 0x80000200
+        official_id = 1091500
+        game_dir, exe_path = self._create_game("LiveArtGame", "Play.exe", 100)
+        self._write_vdf([
+            {"appid": live_id, "name": "Live", "exe": str(exe_path), "start_dir": str(game_dir)},
+        ])
+
+        (self.grid_dir / f"{live_id}p.png").write_bytes(b"live")
+        dead_p = self.grid_dir / f"{dead_id}p.png"
+        dead_hero = self.grid_dir / f"{dead_id}_hero.jpg"
+        dead_p.write_bytes(b"12345")
+        dead_hero.write_bytes(b"1234567")
+        official = self.grid_dir / f"{official_id}p.png"
+        official.write_bytes(b"official")
+
+        scan = asyncio.run(self.plugin.scan_orphan_artwork())
+        self.assertEqual(scan["count"], 2)
+        self.assertEqual(scan["totalBytes"], 12)
+        names = {f["name"] for f in scan["files"]}
+        self.assertEqual(names, {f"{dead_id}p.png", f"{dead_id}_hero.jpg"})
+
+        deleted = asyncio.run(self.plugin.delete_orphan_artwork([str(dead_p), str(official)]))
+        # Official app artwork must still remain untouched (outside allowed non-Steam check? wait: delete_orphan_artwork only deletes passed paths inside grid, scan never surfaces official!)
+        self.assertFalse(dead_p.exists())
+        self.assertTrue(dead_hero.exists())
+
+        # delete_artwork_for_app_ids ignores official IDs and cleans remaining dead_id artwork
+        art_res = asyncio.run(self.plugin.delete_artwork_for_app_ids([dead_id, official_id]))
+        self.assertEqual(art_res["deleted"], 1)
+        self.assertFalse(dead_hero.exists())
+        self.assertTrue(official.exists())
+
+    def test_backup_rotation_list_and_inspect_missing(self):
+        game_a, exe_a = self._create_game("KeepBkp", "Keep.exe", 100)
+        game_b, exe_b = self._create_game("LostBkp", "Lost.exe", 100)
+        self._write_vdf([
+            {"appid": 0x80001001, "name": "Keep Game", "exe": str(exe_a), "start_dir": str(game_a)},
+            {"appid": 0x80001002, "name": "Lost Game", "exe": str(exe_b), "start_dir": str(game_b)},
+        ])
+
+        # Create 22 backups with distinct filenames to verify rotation keeps MAX_BACKUPS (20)
+        backup_dir = self.plugin._backups_dir()
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        src_vdf = self.userdata_config / "shortcuts.vdf"
+        for idx in range(22):
+            dst = backup_dir / f"shortcuts_20260101_{idx:06d}.vdf"
+            dst.write_bytes(src_vdf.read_bytes())
+            os.utime(dst, (1700000000 + idx, 1700000000 + idx))
+        self.plugin._rotate_backups(backup_dir)
+
+        backups = asyncio.run(self.plugin.list_backups())
+        self.assertEqual(len(backups), self.plugin.MAX_BACKUPS)
+        latest_name = backups[0]["filename"]
+        self.assertEqual(latest_name, "shortcuts_20260101_000021.vdf")
+
+        # Remove Lost Game from live shortcuts.vdf and inspect latest backup
+        self._write_vdf([
+            {"appid": 0x80001001, "name": "Keep Game", "exe": str(exe_a), "start_dir": str(game_a)},
+        ])
+        inspected = asyncio.run(self.plugin.inspect_backup(latest_name))
+        self.assertIsNone(inspected["error"])
+        self.assertEqual(len(inspected["missing"]), 1)
+        self.assertEqual(inspected["missing"][0]["name"], "Lost Game")
+        self.assertTrue(inspected["missing"][0]["existsOnDisk"])
+
+    def test_get_suggested_folders(self):
+        downloads = self.user_home / "Downloads"
+        downloads.mkdir(parents=True, exist_ok=True)
+        asyncio.run(self.plugin.save_settings([str(self.games_dir)], [], ""))
+
+        suggestions = asyncio.run(self.plugin.get_suggested_folders())
+        paths = {s["path"] for s in suggestions}
+        self.assertIn(os.path.abspath(str(downloads)), paths)
+        self.assertNotIn(os.path.abspath(str(self.games_dir)), paths)
+
 
 if __name__ == "__main__":
     unittest.main()

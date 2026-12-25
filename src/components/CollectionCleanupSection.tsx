@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   adjustDeletePath,
   backupShortcuts,
+  deleteArtworkForAppIds,
   deleteGameDirectory,
   prepareCollectionCleanup,
 } from "../api";
@@ -16,7 +17,7 @@ import {
 } from "../steam";
 import type { DelEntry, UserCollectionSummary } from "../types";
 import { actionColors, formatBytes } from "../utils";
-import { ActionButton, DirectionalNavZone, PathWithBoldFilename } from "./Common";
+import { ActionButton, DirectionalNavZone, PathWithBoldFilename, QuickSearchInput } from "./Common";
 import { showCollectionPickerModal } from "./Modals";
 
 function deduplicatedBytes(entries: DelEntry[]): number {
@@ -36,6 +37,7 @@ type CollectionCleanupSectionProps = {
   userHome: string;
   externalRefreshToken: number;
   disabled: boolean;
+  cleanArtworkOnDelete: boolean;
   onWaitShortcutsRemoved: (appIds: number[]) => Promise<void>;
   onAfterDelete: (removedAppIds: number[]) => Promise<void>;
 };
@@ -44,6 +46,7 @@ export function CollectionCleanupSection({
   userHome,
   externalRefreshToken,
   disabled,
+  cleanArtworkOnDelete,
   onWaitShortcutsRemoved,
   onAfterDelete,
 }: CollectionCleanupSectionProps) {
@@ -52,6 +55,7 @@ export function CollectionCleanupSection({
   const [delEntries, setDelEntries] = useState<DelEntry[]>([]);
   const [selectedDel, setSelectedDel] = useState<Set<number>>(new Set());
   const [openDelGame, setOpenDelGame] = useState<number | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
   const [loading, setLoading] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
@@ -111,12 +115,30 @@ export function CollectionCleanupSection({
     }
   }, [selectedCollectionId, externalRefreshToken, loadCollectionEntries]);
 
+  const filteredEntries = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return delEntries;
+    return delEntries.filter(
+      (x) =>
+        x.name.toLowerCase().includes(q) ||
+        x.deletePath.toLowerCase().includes(q) ||
+        x.exe.toLowerCase().includes(q),
+    );
+  }, [delEntries, searchQuery]);
+
   const totalBytes = useMemo(() => deduplicatedBytes(delEntries), [delEntries]);
   const selectedTargets = useMemo(
     () => delEntries.filter((x) => selectedDel.has(x.appId) && x.canDelete),
     [delEntries, selectedDel],
   );
   const selectedBytes = useMemo(() => deduplicatedBytes(selectedTargets), [selectedTargets]);
+
+  const selectableFilteredIds = useMemo(
+    () => filteredEntries.filter((x) => x.canDelete).map((x) => x.appId),
+    [filteredEntries],
+  );
+  const allFilteredSelected =
+    selectableFilteredIds.length > 0 && selectableFilteredIds.every((id) => selectedDel.has(id));
 
   const openPicker = () => {
     const list = refreshCollections();
@@ -127,6 +149,7 @@ export function CollectionCleanupSection({
         setSelectedCollectionId(id);
         setSelectedDel(new Set());
         setOpenDelGame(null);
+        setSearchQuery("");
       },
     });
   };
@@ -196,6 +219,9 @@ export function CollectionCleanupSection({
       if (removedIds.length) {
         await removeAppsFromAllCollections(removedIds);
         await removeShortcutsReliably(removedIds);
+        if (cleanArtworkOnDelete) {
+          await deleteArtworkForAppIds(removedIds);
+        }
         await onWaitShortcutsRemoved(removedIds);
         refreshCollections();
         if (selectedCollectionId) {
@@ -324,25 +350,47 @@ export function CollectionCleanupSection({
           </DirectionalNavZone>
 
           {selectedCollection && !loading && delEntries.length > 0 && (
-            <div
-              style={{
-                marginTop: "7px",
-                padding: "7px 9px",
-                borderRadius: "8px",
-                background: "rgba(255,255,255,.04)",
-                display: "flex",
-                justifyContent: "space-between",
-                gap: "8px",
-                fontSize: "11px",
-              }}
-            >
-              <span>
-                {delEntries.length} {tr("storageGames")}
-              </span>
-              <strong>
-                {tr("storageTotal")} {formatBytes(totalBytes)}
-              </strong>
-            </div>
+            <>
+              <div
+                style={{
+                  marginTop: "7px",
+                  padding: "7px 9px",
+                  borderRadius: "8px",
+                  background: "rgba(255,255,255,.04)",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                  fontSize: "11px",
+                }}
+              >
+                <span>
+                  {delEntries.length} {tr("storageGames")}
+                </span>
+                <strong>
+                  {tr("storageTotal")} {formatBytes(totalBytes)}
+                </strong>
+              </div>
+              <QuickSearchInput value={searchQuery} onChange={setSearchQuery} />
+              {selectableFilteredIds.length > 1 && (
+                <ActionButton
+                  tone="neutral"
+                  onClick={() =>
+                    setSelectedDel((cur) => {
+                      const next = new Set(cur);
+                      if (allFilteredSelected) {
+                        for (const id of selectableFilteredIds) next.delete(id);
+                      } else {
+                        for (const id of selectableFilteredIds) next.add(id);
+                      }
+                      return next;
+                    })
+                  }
+                  disabled={busy}
+                >
+                  {allFilteredSelected ? tr("clearSelection") : tr("selectAll")} ({selectableFilteredIds.length})
+                </ActionButton>
+              )}
+            </>
           )}
 
           {selectedTargets.length > 0 && (
@@ -392,7 +440,7 @@ export function CollectionCleanupSection({
       )}
 
       {!loading &&
-        delEntries.map((entry) => {
+        filteredEntries.map((entry) => {
           const gameOpen = openDelGame === entry.appId;
           const checked = selectedDel.has(entry.appId);
           return (

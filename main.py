@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import shutil
 import struct
 import threading
@@ -18,6 +19,9 @@ class Plugin:
     MAX_ARTWORK_PREVIEW_BYTES = 3 * 1024 * 1024
     ARTWORK_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
     SIZE_CACHE_TTL_SECONDS = 6 * 60 * 60
+    MAX_BACKUPS = 20
+    NON_STEAM_APPID_BIT = 0x80000000
+    ARTWORK_STEM_RE = re.compile(r"^(\d+)(?:p|_hero|_logo|_icon)?$", re.IGNORECASE)
 
     def __init__(self):
         self._init_runtime_state()
@@ -64,6 +68,8 @@ class Plugin:
             "watchedFolders": [],
             "ignoredExecutables": [],
             "defaultCompatTool": "",
+            "autoAddCollectionId": "",
+            "cleanArtworkOnDelete": True,
             "userHome": user_home,
         }
         path = self._settings_file()
@@ -91,10 +97,16 @@ class Plugin:
                     if normalized and normalized not in ignored:
                         ignored.append(normalized)
 
+            clean_art = data.get("cleanArtworkOnDelete")
+            if not isinstance(clean_art, bool):
+                clean_art = True
+
             return {
                 "watchedFolders": watched_folders,
                 "ignoredExecutables": ignored,
                 "defaultCompatTool": str(data.get("defaultCompatTool", defaults["defaultCompatTool"]) or ""),
+                "autoAddCollectionId": str(data.get("autoAddCollectionId", "") or ""),
+                "cleanArtworkOnDelete": clean_art,
                 "userHome": user_home,
             }
         except Exception as exc:
@@ -407,7 +419,14 @@ class Plugin:
     async def get_settings(self):
         return self._load_settings()
 
-    async def save_settings(self, watched_folders, ignored_executables=None, default_compat_tool: str = ""):
+    async def save_settings(
+        self,
+        watched_folders,
+        ignored_executables=None,
+        default_compat_tool: str = "",
+        auto_add_collection_id: str = "",
+        clean_artwork_on_delete: bool = True,
+    ):
         if not isinstance(watched_folders, list):
             watched_folders = []
         cleaned = []
@@ -429,6 +448,8 @@ class Plugin:
             "watchedFolders": cleaned,
             "ignoredExecutables": ignored,
             "defaultCompatTool": str(default_compat_tool or ""),
+            "autoAddCollectionId": str(auto_add_collection_id or ""),
+            "cleanArtworkOnDelete": bool(clean_artwork_on_delete),
         }
         path = self._settings_file()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -998,23 +1019,145 @@ class Plugin:
     async def get_shortcuts_snapshot(self):
         return await asyncio.to_thread(self._get_shortcuts_snapshot_sync)
 
-    def _scan_unregistered_exes(self, registered_exes, settings, cancel_event=None, scan_id=None):
+    def _clean_game_name(self, path: Path, game_name: str) -> str:
+        """Return a cleaner display name for Steam shortcuts when EXE filename is generic."""
+        stem = path.stem.strip()
+        lower = stem.lower()
+        generic_exact = {
+            "game", "start", "launcher", "play", "client", "main", "run",
+            "win64", "win32", "x64", "x86", "shipping", "binary", "binaries",
+        }
+        if (
+            lower in generic_exact
+            or lower.endswith("-win64-shipping")
+            or lower.endswith("_win64_shipping")
+            or lower.endswith("-win32-shipping")
+            or lower.endswith("_win32_shipping")
+        ):
+            cleaned_folder = str(game_name or "").strip()
+            if cleaned_folder:
+                return cleaned_folder
+        return stem or str(game_name or "").strip() or path.name
+
+    def _scan_index_file(self) -> Path:
+        return Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "scan_index.json"
+
+    def _load_scan_index(self):
+        path = self._scan_index_file()
+        if not path.exists():
+            return {"version": 1, "roots": {}}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("roots"), dict):
+                raise ValueError("invalid scan index")
+            return data
+        except Exception:
+            return {"version": 1, "roots": {}}
+
+    def _save_scan_index(self, index):
+        path = self._scan_index_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(index, ensure_ascii=True, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(path)
+
+    def _walk_subtree_exes(self, root_dir: Path, watched_folder: Path, errors, cancel_event, update_progress, counters):
+        """Walk one game subtree and return all non-helper .exe file paths."""
+        found = []
+        pending = [(root_dir, 0)]
+        visited_dirs = set()
+        max_depth = 16
+        skip_dir_names = {
+            "paks",
+            "movies",
+            "screenshots",
+            "logs",
+            "log",
+            "shadercache",
+            "shader_cache",
+            "deriveddatacache",
+            "node_modules",
+            "__pycache__",
+            ".git",
+            ".svn",
+            "crashreports",
+            "crashreport",
+            "temp",
+            "tmp",
+            "windows",
+            "system32",
+            "syswow64",
+            "winsxs",
+            "programdata",
+            "appdata",
+            "microsoft.net",
+            "assembly",
+            "servicing",
+            "installer",
+            "fonts",
+        }
+        while pending and not (cancel_event is not None and cancel_event.is_set()):
+            current, depth = pending.pop()
+            counters["visited"] += 1
+            if counters["visited"] == 1 or counters["visited"] % 16 == 0:
+                update_progress(current, watched_folder)
+            try:
+                current_key = os.path.normcase(os.path.normpath(str(current)))
+                if current_key in visited_dirs:
+                    continue
+                visited_dirs.add(current_key)
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if cancel_event is not None and cancel_event.is_set():
+                            break
+                        name = entry.name
+                        if name.startswith("."):
+                            continue
+                        lname = name.lower()
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if lname.endswith(".exe"):
+                                if entry.is_file(follow_symlinks=False):
+                                    counters["exes"] += 1
+                                    if counters["exes"] % 8 == 0:
+                                        update_progress(current, watched_folder)
+                                    p = Path(entry.path)
+                                    if not self._is_non_game_executable(p):
+                                        found.append(self._scan_path(str(p)))
+                                continue
+                            if lname in skip_dir_names or depth >= max_depth:
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                pending.append((Path(entry.path), depth + 1))
+                        except OSError as exc:
+                            errors.append(f"{entry.path}: {exc}")
+            except (PermissionError, FileNotFoundError, OSError) as exc:
+                errors.append(f"{current}: {exc}")
+        return found
+
+    def _scan_unregistered_exes(
+        self,
+        registered_exes,
+        settings,
+        cancel_event=None,
+        scan_id=None,
+        force_full: bool = False,
+    ):
         raw_folders = settings.get("watchedFolders", [])
         if not isinstance(raw_folders, list) or not raw_folders:
-            # No watched folders is a valid configuration. Keep the return
-            # shape identical to the normal scan path so callers can safely
-            # unpack (items, error, truncated, cancelled).
             return [], None, False, False
 
-        # Discovery must be purely lexical. realpath()/stat on arbitrary
-        # Downloads trees can block on broken links, FUSE mounts or stale media.
         registered_paths = [self._scan_path(path) for path in registered_exes if path]
         registered = set(registered_paths)
         discovered_by_path = {}
         errors = []
         truncated = False
-        visited_count = 0
-        exe_count = 0
+        counters = {"visited": 0, "exes": 0}
+
+        index = self._load_scan_index()
+        index_roots = index.setdefault("roots", {})
+        index_changed = False
 
         def update_progress(current_folder="", root_folder=""):
             if scan_id is None:
@@ -1029,8 +1172,8 @@ class Plugin:
                     "active": True,
                     "currentFolder": str(current_folder or ""),
                     "rootFolder": str(root_folder or self._scan_state.get("rootFolder", "")),
-                    "visitedFolders": visited_count,
-                    "foundExes": exe_count,
+                    "visitedFolders": counters["visited"],
+                    "foundExes": counters["exes"],
                     "phase": "walking",
                     "phaseDetail": "directory traversal",
                     "lastUpdateAt": now,
@@ -1051,21 +1194,16 @@ class Plugin:
                 continue
 
             registered_game_roots = self._registered_game_roots(registered_paths, folder)
+            root_path_str = self._scan_path(str(folder))
             update_progress(folder, folder)
 
-            def consider(path: Path):
-                nonlocal truncated, exe_count
-                if path.suffix.lower() != ".exe":
+            def consider_exe_path(candidate_path: str):
+                nonlocal truncated
+                if truncated:
                     return
-                exe_count += 1
-                if exe_count % 4 == 0:
-                    update_progress(path.parent, folder)
-                if self._is_non_game_executable(path):
-                    return
-                candidate_path = self._scan_path(str(path))
-                root_path = self._scan_path(str(folder))
+                path = Path(candidate_path)
                 try:
-                    if os.path.commonpath([candidate_path, root_path]) != root_path:
+                    if os.path.commonpath([candidate_path, root_path_str]) != root_path_str:
                         errors.append(f"Out of scope skipped: {candidate_path}")
                         return
                 except (ValueError, OSError):
@@ -1073,113 +1211,115 @@ class Plugin:
                 if candidate_path in registered or candidate_path in discovered_by_path:
                     return
 
-                # If another executable from the same inferred game folder is already
-                # registered in Steam, do not list this helper/alternate executable as
-                # an unregistered game. Ambiguous roots return None and remain visible.
                 inferred_root, _confidence = self._infer_game_root(candidate_path, folder)
                 if inferred_root and self._scan_path(inferred_root) in registered_game_roots:
                     return
 
                 score, score_label = self._game_candidate_score(path)
                 group_root = self._scan_path(inferred_root) if inferred_root else self._scan_path(str(path.parent))
+                game_name = Path(group_root).name or path.stem
                 discovered_by_path[candidate_path] = {
                     "name": path.name,
+                    "suggestedName": self._clean_game_name(path, game_name),
                     "path": candidate_path,
                     "relativePath": os.path.relpath(candidate_path, str(folder)),
                     "rootFolder": str(folder),
                     "gameRoot": group_root,
-                    "gameName": Path(group_root).name or path.stem,
+                    "gameName": game_name,
                     "candidateScore": score,
                     "candidateLabel": score_label,
                 }
                 if len(discovered_by_path) >= self.MAX_DISCOVERED_EXES:
                     truncated = True
 
+            # Collect top-level game roots (including 1-char bucket folders like /Games/H/HollowKnight)
+            top_subtrees = []
             try:
-                pending = [(folder, 0)]
-                visited_dirs = set()
-                max_depth = 16
-                # Large asset/cache trees almost never contain the game's primary
-                # executable and are extremely expensive to traverse on SD cards.
-                # Keep this list conservative: executable-bearing folders such as
-                # Binaries, Win64, bin, Engine and *_Data are intentionally NOT
-                # skipped.
-                skip_dir_names = {
-                    "paks",
-                    "movies",
-                    "screenshots",
-                    "logs",
-                    "log",
-                    "shadercache",
-                    "shader_cache",
-                    "deriveddatacache",
-                    "node_modules",
-                    "__pycache__",
-                    ".git",
-                    ".svn",
-                    "crashreports",
-                    "crashreport",
-                    "temp",
-                    "tmp",
-                    "windows",
-                    "system32",
-                    "syswow64",
-                    "winsxs",
-                    "programdata",
-                    "appdata",
-                    "microsoft.net",
-                    "assembly",
-                    "servicing",
-                    "installer",
-                    "fonts",
-                }
-                while pending and not truncated and not (cancel_event is not None and cancel_event.is_set()):
-                    current, depth = pending.pop()
-                    visited_count += 1
-                    if visited_count == 1 or visited_count % 8 == 0:
-                        update_progress(current, folder)
-                    try:
-                        # Do not call realpath() for every directory. On removable
-                        # filesystems that can block on a problematic symlink/mount.
-                        current_key = os.path.normcase(os.path.normpath(str(current)))
-                        if current_key in visited_dirs:
+                counters["visited"] += 1
+                with os.scandir(folder) as top_entries:
+                    for entry in top_entries:
+                        if cancel_event is not None and cancel_event.is_set():
+                            break
+                        if entry.name.startswith(".") or entry.is_symlink():
                             continue
-                        visited_dirs.add(current_key)
-                        with os.scandir(current) as entries:
-                            for entry in entries:
-                                if cancel_event is not None and cancel_event.is_set():
-                                    break
-                                name = entry.name
-                                if name.startswith("."):
-                                    continue
-                                lname = name.lower()
-                                try:
-                                    # Never resolve file symlinks during discovery. A broken
-                                    # or remote symlink can block in stat()/realpath() and cannot
-                                    # be interrupted cleanly from a Python thread.
-                                    if entry.is_symlink():
-                                        continue
-
-                                    if lname.endswith(".exe"):
-                                        if entry.is_file(follow_symlinks=False):
-                                            consider(Path(entry.path))
-                                            if truncated:
-                                                break
-                                        continue
-
-                                    if lname in skip_dir_names or depth >= max_depth:
-                                        continue
-
-                                    if entry.is_dir(follow_symlinks=False):
-                                        pending.append((Path(entry.path), depth + 1))
-                                except OSError as exc:
-                                    errors.append(f"{entry.path}: {exc}")
-                    except (PermissionError, FileNotFoundError, OSError) as exc:
-                        errors.append(f"{current}: {exc}")
-            except Exception as exc:
+                        try:
+                            if entry.name.lower().endswith(".exe") and entry.is_file(follow_symlinks=False):
+                                counters["exes"] += 1
+                                p = Path(entry.path)
+                                if not self._is_non_game_executable(p):
+                                    consider_exe_path(self._scan_path(str(p)))
+                            elif entry.is_dir(follow_symlinks=False):
+                                # 1-char alphabet bucket: expand one level so each game is cached individually
+                                if len(entry.name) == 1 and entry.name.isalnum():
+                                    counters["visited"] += 1
+                                    try:
+                                        with os.scandir(entry.path) as bucket_entries:
+                                            for sub in bucket_entries:
+                                                if sub.name.startswith(".") or sub.is_symlink():
+                                                    continue
+                                                if sub.name.lower().endswith(".exe") and sub.is_file(follow_symlinks=False):
+                                                    counters["exes"] += 1
+                                                    sp = Path(sub.path)
+                                                    if not self._is_non_game_executable(sp):
+                                                        consider_exe_path(self._scan_path(str(sp)))
+                                                elif sub.is_dir(follow_symlinks=False):
+                                                    top_subtrees.append(sub)
+                                    except (PermissionError, FileNotFoundError, OSError) as exc:
+                                        errors.append(f"{entry.path}: {exc}")
+                                else:
+                                    top_subtrees.append(entry)
+                        except OSError as exc:
+                            errors.append(f"{entry.path}: {exc}")
+            except (PermissionError, FileNotFoundError, OSError) as exc:
                 errors.append(f"{folder}: {exc}")
+
+            for dir_entry in top_subtrees:
+                if truncated or (cancel_event is not None and cancel_event.is_set()):
+                    break
+                dir_path = self._scan_path(dir_entry.path)
+                try:
+                    mtime_ns = int(dir_entry.stat(follow_symlinks=False).st_mtime_ns)
+                except OSError:
+                    mtime_ns = -1
+
+                cached = index_roots.get(dir_path)
+                if (
+                    not force_full
+                    and mtime_ns > 0
+                    and isinstance(cached, dict)
+                    and cached.get("mtimeNs") == mtime_ns
+                    and isinstance(cached.get("exes"), list)
+                ):
+                    counters["visited"] += 1
+                    exe_list = cached["exes"]
+                    counters["exes"] += len(exe_list)
+                else:
+                    exe_list = self._walk_subtree_exes(
+                        Path(dir_path),
+                        folder,
+                        errors,
+                        cancel_event,
+                        update_progress,
+                        counters,
+                    )
+                    if not (cancel_event is not None and cancel_event.is_set()) and mtime_ns > 0:
+                        index_roots[dir_path] = {"mtimeNs": mtime_ns, "exes": exe_list}
+                        index_changed = True
+
+                for exe_path in exe_list:
+                    consider_exe_path(exe_path)
+                    if truncated:
+                        break
+
             if truncated:
                 break
+
+        cancelled = bool(cancel_event is not None and cancel_event.is_set())
+        if index_changed and not cancelled:
+            try:
+                self._save_scan_index(index)
+            except Exception as exc:
+                decky.logger.warning("Could not save scan index: %s", exc)
 
         if scan_id is not None:
             with self._scan_state_lock:
@@ -1194,7 +1334,6 @@ class Plugin:
                     })
         discovered = list(discovered_by_path.values())
         discovered.sort(key=lambda item: (item["rootFolder"].lower(), item["relativePath"].lower()))
-        cancelled = bool(cancel_event is not None and cancel_event.is_set())
         return discovered, "; ".join(errors) if errors else None, truncated, cancelled
 
     def _size_cache_file(self) -> Path:
@@ -1432,7 +1571,7 @@ class Plugin:
         """Return browsable child folders for the in-QAM folder browser."""
         return await asyncio.to_thread(self._list_directories_sync, path)
 
-    def _scan_shortcuts_sync(self, cancel_event=None, scan_id=None):
+    def _scan_shortcuts_sync(self, cancel_event=None, scan_id=None, force_full: bool = False):
         def set_phase(phase, detail="", current_folder=None, root_folder=None):
             if scan_id is None:
                 return
@@ -1495,11 +1634,10 @@ class Plugin:
             settings,
             cancel_event,
             scan_id,
+            force_full=force_full,
         )
 
         set_phase("filter_ignored", f"{len(unregistered)} discovered EXE(s)")
-        # Match both lexical (_scan_path) and canonical (_canonical_path) paths so
-        # symlinked watched folders and legacy settings.json entries both match.
         ignored_set = set()
         for raw_ignored in settings.get("ignoredExecutables", []):
             if not raw_ignored:
@@ -1515,6 +1653,7 @@ class Plugin:
         unregistered = [x for x in unregistered if x.get("path", "") not in ignored_set]
 
         set_phase("build_result", f"{len(unregistered)} unregistered / {len(ignored)} ignored")
+        orphan_artwork = self._scan_orphan_artwork_sync(items)
         result = {
             "total": len(items),
             "healthy": sum(1 for x in visible_items if x["status"] == "healthy"),
@@ -1530,19 +1669,14 @@ class Plugin:
             "folderScanError": folder_error,
             "folderScanTruncated": truncated,
             "scanCancelled": scan_cancelled,
+            "orphanArtwork": orphan_artwork,
             "items": items,
         }
         set_phase("returning", "scan complete")
         return result
 
-    async def start_scan(self):
-        """Start a background scan and return immediately with its scan id.
-
-        This avoids holding a long-lived Decky RPC request open while the filesystem
-        worker runs. Some Decky builds can leave the frontend promise pending even
-        after the Python coroutine has finished, especially while status polling is
-        happening concurrently.
-        """
+    async def start_scan(self, force_full: bool = False):
+        """Start a background scan and return immediately with its scan id."""
         cancel_event = threading.Event()
         with self._scan_state_lock:
             self._scan_sequence += 1
@@ -1571,13 +1705,13 @@ class Plugin:
                 "resultReady": False,
                 "resultError": None,
             }
-        task = asyncio.create_task(self._run_scan_background(cancel_event, scan_id))
+        task = asyncio.create_task(self._run_scan_background(cancel_event, scan_id, bool(force_full)))
         self._active_scan_task = task
         return {"success": True, "scanId": scan_id}
 
-    async def _run_scan_background(self, cancel_event, scan_id):
+    async def _run_scan_background(self, cancel_event, scan_id, force_full: bool = False):
         try:
-            result = await asyncio.to_thread(self._scan_shortcuts_sync, cancel_event, scan_id)
+            result = await asyncio.to_thread(self._scan_shortcuts_sync, cancel_event, scan_id, force_full)
             with self._scan_state_lock:
                 if self._scan_state.get("scanId") == scan_id:
                     self._last_scan_result = result
@@ -1611,12 +1745,7 @@ class Plugin:
                     self._active_scan_task = None
 
     async def get_scan_result_json(self, scan_id):
-        """Return the completed scan as one pre-serialized JSON string.
-
-        Decky's Python bridge can stall while recursively serializing a large nested
-        ScanResult object even after this coroutine has returned. Serializing here
-        keeps the bridge payload to a single primitive string.
-        """
+        """Return the completed scan as one pre-serialized JSON string."""
         wanted = int(scan_id)
         with self._scan_state_lock:
             result_id = self._last_scan_result_id
@@ -1631,11 +1760,6 @@ class Plugin:
         else:
             envelope = {"ready": True, "scanId": wanted, "result": result, "error": None}
         try:
-            # File names on Linux may contain undecodable byte sequences. Python
-            # represents those with surrogateescape code points; ensure_ascii=False
-            # can then fail when the bridge encodes the JSON string as UTF-8.
-            # ASCII-escaped JSON is safe for arbitrary filesystem names and the
-            # frontend's JSON.parse() restores ordinary Unicode transparently.
             return json.dumps(
                 envelope,
                 ensure_ascii=True,
@@ -1675,12 +1799,154 @@ class Plugin:
         state["staleMs"] = max(0, int((now - last_update) * 1000))
         return state
 
+    # --- Orphan artwork detection & cleanup ---
+
+    def _scan_orphan_artwork_sync(self, live_items=None):
+        if live_items is None:
+            live_items = self._read_all_shortcuts(include_artwork=False)
+        live_app_ids = {
+            int(item["appId"]) & 0xFFFFFFFF
+            for item in live_items
+            if item.get("appId") is not None
+        }
+        ext_set = set(self.ARTWORK_EXTENSIONS)
+        orphan_files = []
+        total_bytes = 0
+        for grid_dir in self._all_grid_dirs():
+            try:
+                with os.scandir(grid_dir) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                                continue
+                            stem, ext = os.path.splitext(entry.name)
+                            if ext.lower() not in ext_set:
+                                continue
+                            m = self.ARTWORK_STEM_RE.match(stem)
+                            if not m:
+                                continue
+                            app_id = int(m.group(1)) & 0xFFFFFFFF
+                            # Only touch non-Steam shortcut AppIDs (>= 0x80000000) to protect official Steam games.
+                            if app_id < self.NON_STEAM_APPID_BIT:
+                                continue
+                            if app_id in live_app_ids:
+                                continue
+                            size_bytes = entry.stat(follow_symlinks=False).st_size
+                            total_bytes += size_bytes
+                            orphan_files.append({
+                                "path": self._canonical_path(entry.path),
+                                "name": entry.name,
+                                "appId": app_id,
+                                "sizeBytes": size_bytes,
+                            })
+                        except OSError:
+                            continue
+            except (OSError, PermissionError):
+                continue
+
+        orphan_files.sort(key=lambda item: (-item["sizeBytes"], item["name"].lower()))
+        return {
+            "count": len(orphan_files),
+            "totalBytes": total_bytes,
+            "files": orphan_files,
+        }
+
+    async def scan_orphan_artwork(self):
+        return await asyncio.to_thread(self._scan_orphan_artwork_sync, None)
+
+    def _delete_orphan_artwork_sync(self, paths):
+        if not isinstance(paths, list) or not paths:
+            return {"deleted": 0, "freedBytes": 0, "failed": 0}
+        allowed_grids = {self._canonical_path(str(g)) for g in self._all_grid_dirs()}
+        ext_set = set(self.ARTWORK_EXTENSIONS)
+        deleted = 0
+        freed = 0
+        failed = 0
+        for raw_path in paths:
+            target = self._canonical_path(str(raw_path or ""))
+            if not target:
+                continue
+            p = Path(target)
+            parent = self._canonical_path(str(p.parent))
+            m = self.ARTWORK_STEM_RE.match(p.stem)
+            if (
+                parent not in allowed_grids
+                or p.suffix.lower() not in ext_set
+                or not m
+                or (int(m.group(1)) & 0xFFFFFFFF) < self.NON_STEAM_APPID_BIT
+            ):
+                failed += 1
+                continue
+            try:
+                if p.exists() and p.is_file():
+                    sz = p.stat().st_size
+                    p.unlink()
+                    deleted += 1
+                    freed += sz
+            except OSError:
+                failed += 1
+        return {"deleted": deleted, "freedBytes": freed, "failed": failed}
+
+    async def delete_orphan_artwork(self, paths):
+        return await asyncio.to_thread(self._delete_orphan_artwork_sync, paths)
+
+    def _delete_artwork_for_app_ids_sync(self, app_ids):
+        wanted = set()
+        if isinstance(app_ids, list):
+            for value in app_ids:
+                try:
+                    n = int(value) & 0xFFFFFFFF
+                    if n >= self.NON_STEAM_APPID_BIT:
+                        wanted.add(n)
+                except (TypeError, ValueError):
+                    continue
+        if not wanted:
+            return {"deleted": 0, "freedBytes": 0}
+
+        deleted = 0
+        freed = 0
+        for grid_dir in self._all_grid_dirs():
+            for app_id in wanted:
+                for stem in (f"{app_id}p", str(app_id), f"{app_id}_hero", f"{app_id}_logo", f"{app_id}_icon"):
+                    artwork = self._find_artwork_file(grid_dir, stem)
+                    if artwork:
+                        try:
+                            sz = artwork.stat().st_size
+                            artwork.unlink()
+                            deleted += 1
+                            freed += sz
+                        except OSError:
+                            continue
+        return {"deleted": deleted, "freedBytes": freed}
+
+    async def delete_artwork_for_app_ids(self, app_ids):
+        return await asyncio.to_thread(self._delete_artwork_for_app_ids_sync, app_ids)
+
+    # --- Backup, rotation, and live restore ---
+
+    def _backups_dir(self) -> Path:
+        return Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "backups"
+
+    def _rotate_backups(self, backup_dir: Path):
+        if not backup_dir.exists():
+            return
+        files = sorted(
+            [p for p in backup_dir.glob("shortcuts_*.vdf") if p.is_file()],
+            key=lambda p: (p.stat().st_mtime, p.name),
+            reverse=True,
+        )
+        for old in files[self.MAX_BACKUPS:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+
     async def backup_shortcuts(self):
         files = self._candidate_shortcuts_files()
         if not files:
             return {"success": False, "files": [], "error": "shortcuts.vdf not found"}
 
-        backup_dir = Path(decky.DECKY_PLUGIN_SETTINGS_DIR) / "backups"
+        backup_dir = self._backups_dir()
         backup_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         created = []
@@ -1689,7 +1955,122 @@ class Plugin:
             dst = backup_dir / f"shortcuts_{stamp}{suffix}.vdf"
             shutil.copy2(src, dst)
             created.append(str(dst))
+        self._rotate_backups(backup_dir)
         return {"success": True, "files": created}
+
+    def _list_backups_sync(self):
+        backup_dir = self._backups_dir()
+        if not backup_dir.exists():
+            return []
+        files = sorted(
+            [p for p in backup_dir.glob("shortcuts_*.vdf") if p.is_file()],
+            key=lambda p: (p.stat().st_mtime, p.name),
+            reverse=True,
+        )
+        result = []
+        for p in files:
+            try:
+                stat = p.stat()
+                items = self._read_shortcuts(p, include_artwork=False)
+                non_util = [x for x in items if not x.get("utilityShortcut")]
+                result.append({
+                    "filename": p.name,
+                    "createdAt": int(stat.st_mtime * 1000),
+                    "sizeBytes": stat.st_size,
+                    "shortcutCount": len(non_util),
+                })
+            except Exception:
+                continue
+        return result
+
+    async def list_backups(self):
+        return await asyncio.to_thread(self._list_backups_sync)
+
+    def _inspect_backup_sync(self, filename: str):
+        safe_name = os.path.basename(str(filename or "").strip())
+        if not safe_name or not safe_name.endswith(".vdf"):
+            return {"missing": [], "error": "Invalid backup filename."}
+        backup_path = self._backups_dir() / safe_name
+        if not backup_path.exists() or not backup_path.is_file():
+            return {"missing": [], "error": "Backup file not found."}
+
+        try:
+            backup_items = self._read_shortcuts(backup_path, include_artwork=False)
+        except Exception as exc:
+            return {"missing": [], "error": str(exc)}
+
+        live_items = self._read_all_shortcuts(include_artwork=False)
+        live_app_ids = {int(i["appId"]) & 0xFFFFFFFF for i in live_items if i.get("appId") is not None}
+        live_exes = {self._canonical_path(i.get("exe", "")) for i in live_items if i.get("exe")}
+
+        missing = []
+        for item in backup_items:
+            if item.get("utilityShortcut"):
+                continue
+            app_id = item.get("appId")
+            canon_exe = self._canonical_path(item.get("exe", ""))
+            if app_id is not None and (int(app_id) & 0xFFFFFFFF) in live_app_ids:
+                continue
+            if canon_exe and canon_exe in live_exes:
+                continue
+            missing.append({
+                "appId": app_id,
+                "name": item.get("name", "Unnamed shortcut"),
+                "exe": item.get("exe", ""),
+                "startDir": item.get("startDir", ""),
+                "launchOptions": item.get("launchOptions", ""),
+                "existsOnDisk": bool(canon_exe and os.path.exists(canon_exe)),
+            })
+        missing.sort(key=lambda x: x["name"].lower())
+        return {"missing": missing, "error": None}
+
+    async def inspect_backup(self, filename: str):
+        return await asyncio.to_thread(self._inspect_backup_sync, filename)
+
+    # --- Suggested watched folders ---
+
+    def _get_suggested_folders_sync(self):
+        settings = self._load_settings()
+        existing = {self._scan_path(p) for p in settings.get("watchedFolders", []) if p}
+        existing_canon = {self._canonical_path(p) for p in settings.get("watchedFolders", []) if p}
+        user_home = Path(self._user_home())
+
+        candidates = [
+            user_home / "Games",
+            user_home / "Downloads",
+            user_home / "Desktop",
+        ]
+        for media_root in (Path("/run/media/deck"), Path("/run/media")):
+            if media_root.exists() and media_root.is_dir():
+                try:
+                    for child in sorted(media_root.iterdir(), key=lambda p: p.name.lower()):
+                        if child.is_dir() and not child.name.startswith("."):
+                            candidates.append(child)
+                except (OSError, PermissionError):
+                    pass
+
+        suggestions = []
+        seen = set()
+        for cand in candidates:
+            try:
+                if not cand.exists() or not cand.is_dir():
+                    continue
+                scanned = self._scan_path(str(cand))
+                canon = self._canonical_path(str(cand))
+                if not scanned or scanned in seen or scanned in existing or canon in existing_canon:
+                    continue
+                seen.add(scanned)
+                suggestions.append({
+                    "name": cand.name or scanned,
+                    "path": scanned,
+                    "isRemovable": scanned.startswith("/run/media/"),
+                })
+            except OSError:
+                continue
+        return suggestions
+
+    async def get_suggested_folders(self):
+        return await asyncio.to_thread(self._get_suggested_folders_sync)
 
     async def _main(self):
         self._init_runtime_state()

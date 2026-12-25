@@ -1,11 +1,20 @@
-import { ButtonItem, DialogButton, Focusable, ModalRoot, showModal } from "@decky/ui";
+import { ButtonItem, DialogButton, Focusable, ModalRoot, ToggleField, showModal } from "@decky/ui";
 import { toaster } from "@decky/api";
 import { useCallback, useEffect, useState } from "react";
-import { FaFolder, FaFolderOpen, FaTrash } from "react-icons/fa";
-import { listDirectories } from "../api";
+import { FaFolder, FaFolderOpen, FaHistory, FaPlus, FaSdCard, FaTrash } from "react-icons/fa";
+import { getSuggestedFolders, inspectBackup, listBackups, listDirectories } from "../api";
 import { tr } from "../i18n";
-import type { CompatibilityTool, FolderListing, Settings, UserCollectionSummary } from "../types";
-import { actionColors } from "../utils";
+import { listUserCollections, restoreShortcutEntry } from "../steam";
+import type {
+  BackupShortcutEntry,
+  BackupSummary,
+  CompatibilityTool,
+  FolderListing,
+  Settings,
+  SuggestedFolder,
+  UserCollectionSummary,
+} from "../types";
+import { actionColors, formatBytes } from "../utils";
 import {
   ActionButton,
   CompactIconButton,
@@ -183,41 +192,277 @@ export function showCollectionPickerModal({
   showModal(<Picker />);
 }
 
+export function showBackupRestoreModal({
+  defaultCompatTool,
+  onRestored,
+}: {
+  defaultCompatTool: string;
+  onRestored: () => Promise<void>;
+}) {
+  const BackupModal = ({ closeModal }: { closeModal?: () => void }) => {
+    const [backups, setBackups] = useState<BackupSummary[]>([]);
+    const [selectedFile, setSelectedFile] = useState("");
+    const [missing, setMissing] = useState<BackupShortcutEntry[]>([]);
+    const [checkedExes, setCheckedExes] = useState<Set<string>>(new Set());
+    const [loading, setLoading] = useState(true);
+    const [inspecting, setInspecting] = useState(false);
+    const [restoring, setRestoring] = useState(false);
+
+    useEffect(() => {
+      let cancelled = false;
+      void (async () => {
+        setLoading(true);
+        try {
+          const list = await listBackups();
+          if (!cancelled) setBackups(list ?? []);
+        } catch (e) {
+          toaster.toast({ title: tr("pluginName"), body: String(e) });
+        } finally {
+          if (!cancelled) setLoading(false);
+        }
+      })();
+      return () => {
+        cancelled = true;
+      };
+    }, []);
+
+    const handleInspect = async (filename: string) => {
+      setSelectedFile(filename);
+      setInspecting(true);
+      setMissing([]);
+      setCheckedExes(new Set());
+      try {
+        const res = await inspectBackup(filename);
+        if (res.error) throw new Error(res.error);
+        const list = res.missing ?? [];
+        setMissing(list);
+        // Pre-select entries whose executable still exists on disk
+        setCheckedExes(new Set(list.filter((x) => x.existsOnDisk).map((x) => x.exe)));
+      } catch (e) {
+        toaster.toast({ title: tr("pluginName"), body: String(e) });
+      } finally {
+        setInspecting(false);
+      }
+    };
+
+    const handleRestore = async () => {
+      const targets = missing.filter((x) => checkedExes.has(x.exe));
+      if (!targets.length || restoring) return;
+      setRestoring(true);
+      let ok = 0;
+      let failed = 0;
+      try {
+        for (const entry of targets) {
+          try {
+            await restoreShortcutEntry(entry, defaultCompatTool);
+            ok++;
+          } catch {
+            failed++;
+          }
+        }
+        await onRestored();
+        toaster.toast({
+          title: tr("pluginName"),
+          body: failed > 0 ? tr("restoredWithFailures", { ok, failed }) : tr("restoredShortcuts", { count: ok }),
+        });
+        closeModal?.();
+      } finally {
+        setRestoring(false);
+      }
+    };
+
+    return (
+      <ModalRoot onCancel={() => closeModal?.()}>
+        <Focusable flow-children="down" style={{ padding: "10px 16px 18px", minWidth: "540px", maxWidth: "720px" }}>
+          <h2 style={{ margin: "0 0 10px" }}>
+            {selectedFile ? tr("restoreMissingTitle") : tr("backupsAndRestore")}
+          </h2>
+
+          {!selectedFile && (
+            <>
+              <DirectionalNavZone orientation="vertical" style={{ maxHeight: "52vh", overflowY: "auto" }}>
+                {loading && <div style={{ padding: "12px" }}>{tr("loading")}</div>}
+                {!loading && backups.length === 0 && (
+                  <div style={{ padding: "12px", opacity: 0.7 }}>{tr("noBackupsFound")}</div>
+                )}
+                {!loading &&
+                  backups.map((b) => (
+                    <ButtonItem
+                      key={b.filename}
+                      layout="below"
+                      description={tr("backupEntryMeta", {
+                        count: b.shortcutCount,
+                        size: formatBytes(b.sizeBytes),
+                      })}
+                      onClick={() => void handleInspect(b.filename)}
+                    >
+                      <span style={{ ...textStyle, display: "flex", alignItems: "center", gap: "8px" }}>
+                        <FaHistory />
+                        {new Date(b.createdAt).toLocaleString()}
+                      </span>
+                    </ButtonItem>
+                  ))}
+              </DirectionalNavZone>
+              <div style={{ marginTop: "12px" }}>
+                <DialogButton onClick={() => closeModal?.()} style={{ width: "100%" }}>
+                  {tr("cancel")}
+                </DialogButton>
+              </div>
+            </>
+          )}
+
+          {selectedFile && (
+            <>
+              <DirectionalNavZone orientation="vertical" style={{ maxHeight: "48vh", overflowY: "auto" }}>
+                {inspecting && <div style={{ padding: "12px" }}>{tr("loading")}</div>}
+                {!inspecting && missing.length === 0 && (
+                  <div style={{ padding: "12px", opacity: 0.72 }}>{tr("noMissingInBackup")}</div>
+                )}
+                {!inspecting &&
+                  missing.map((entry) => (
+                    <div
+                      key={`${entry.name}-${entry.exe}`}
+                      style={{
+                        margin: "3px 0",
+                        padding: "4px 6px",
+                        borderRadius: "7px",
+                        background: checkedExes.has(entry.exe) ? "rgba(111,208,140,.10)" : "rgba(255,255,255,.03)",
+                      }}
+                    >
+                      <ToggleField
+                        label={<span style={{ fontSize: "12px", fontWeight: 700 }}>{entry.name}</span>}
+                        description={
+                          <span style={{ fontSize: "9.5px", opacity: 0.68 }}>
+                            {entry.existsOnDisk ? entry.exe : `${tr("exeMissingOnDisk")} · ${entry.exe}`}
+                          </span>
+                        }
+                        checked={checkedExes.has(entry.exe)}
+                        disabled={restoring}
+                        onChange={() =>
+                          setCheckedExes((cur) => {
+                            const next = new Set(cur);
+                            next.has(entry.exe) ? next.delete(entry.exe) : next.add(entry.exe);
+                            return next;
+                          })
+                        }
+                      />
+                    </div>
+                  ))}
+              </DirectionalNavZone>
+              <DirectionalNavZone
+                orientation="horizontal"
+                lockCross
+                style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px", marginTop: "12px" }}
+              >
+                <ModalActionButton
+                  tone="neutral"
+                  onClick={() => {
+                    setSelectedFile("");
+                    setMissing([]);
+                  }}
+                  disabled={restoring}
+                >
+                  {tr("up")}
+                </ModalActionButton>
+                <ModalActionButton
+                  tone="success"
+                  onClick={() => void handleRestore()}
+                  disabled={restoring || checkedExes.size === 0}
+                >
+                  {restoring ? tr("loading") : tr("restoreSelected", { count: checkedExes.size })}
+                </ModalActionButton>
+              </DirectionalNavZone>
+            </>
+          )}
+        </Focusable>
+      </ModalRoot>
+    );
+  };
+  showModal(<BackupModal />);
+}
+
 export function showSettingsModal({
   watchedFolders,
   defaultCompatTool,
+  autoAddCollectionId,
+  cleanArtworkOnDelete,
   compatTools,
   userHome,
   busy,
   scanning,
   onSave,
+  onRestoredFromBackup,
 }: {
   watchedFolders: string[];
   defaultCompatTool: string;
+  autoAddCollectionId: string;
+  cleanArtworkOnDelete: boolean;
   compatTools: CompatibilityTool[];
   userHome: string;
   busy: boolean;
   scanning: boolean;
-  onSave: (nextFolders: string[], nextCompat: string, foldersChanged: boolean) => Promise<Settings | null>;
+  onSave: (
+    nextFolders: string[],
+    nextCompat: string,
+    nextAutoCollection: string,
+    nextCleanArtwork: boolean,
+    foldersChanged: boolean,
+  ) => Promise<Settings | null>;
+  onRestoredFromBackup: () => Promise<void>;
 }) {
   const SettingsContent = ({ closeModal }: { closeModal?: () => void }) => {
     const [localFolders, setLocalFolders] = useState<string[]>(watchedFolders);
     const [localCompat, setLocalCompat] = useState(defaultCompatTool);
+    const [localAutoCollection, setLocalAutoCollection] = useState(autoAddCollectionId);
+    const [localCleanArtwork, setLocalCleanArtwork] = useState(cleanArtworkOnDelete);
+    const [suggested, setSuggested] = useState<SuggestedFolder[]>([]);
     const [saving, setSaving] = useState(false);
 
-    const applySettings = async (nextFolders: string[], nextCompat = localCompat) => {
+    const refreshSuggested = useCallback(async () => {
+      try {
+        const list = await getSuggestedFolders();
+        setSuggested(list ?? []);
+      } catch {
+        setSuggested([]);
+      }
+    }, []);
+
+    useEffect(() => {
+      void refreshSuggested();
+    }, [refreshSuggested]);
+
+    const applySettings = async (
+      nextFolders: string[],
+      nextCompat = localCompat,
+      nextCollection = localAutoCollection,
+      nextCleanArt = localCleanArtwork,
+    ) => {
       setSaving(true);
       try {
         const foldersChanged = JSON.stringify(nextFolders) !== JSON.stringify(localFolders);
-        const saved = await onSave(nextFolders, nextCompat, foldersChanged);
+        const saved = await onSave(nextFolders, nextCompat, nextCollection, nextCleanArt, foldersChanged);
         if (saved) {
           setLocalFolders(saved.watchedFolders ?? []);
           setLocalCompat(saved.defaultCompatTool ?? "");
+          setLocalAutoCollection(saved.autoAddCollectionId ?? "");
+          setLocalCleanArtwork(saved.cleanArtworkOnDelete ?? true);
+          if (foldersChanged) {
+            void refreshSuggested();
+          }
         }
         return saved;
       } finally {
         setSaving(false);
       }
+    };
+
+    const addFolderPath = (path: string) => {
+      const normalized = path.trim();
+      if (!normalized) return;
+      const next = Array.from(new Set([...localFolders, normalized]));
+      void applySettings(next).then((saved) => {
+        if (saved) toaster.toast({ title: tr("pluginName"), body: tr("folderAdded") });
+      });
     };
 
     const chooseFolder = () => {
@@ -229,16 +474,8 @@ export function showSettingsModal({
             userHome={userHome}
             onClose={() => closePicker?.()}
             onSelect={(path) => {
-              const normalized = path.trim();
-              if (!normalized) {
-                closePicker?.();
-                return;
-              }
-              const next = Array.from(new Set([...localFolders, normalized]));
               closePicker?.();
-              void applySettings(next).then((saved) => {
-                if (saved) toaster.toast({ title: tr("pluginName"), body: tr("folderAdded") });
-              });
+              addFolderPath(path);
             }}
           />
         </ModalRoot>
@@ -327,9 +564,49 @@ export function showSettingsModal({
       showModal(<Compat />);
     };
 
+    const chooseAutoCollection = () => {
+      const collections = listUserCollections();
+      const Picker = ({ closeModal: closePicker }: { closeModal?: () => void }) => (
+        <ModalRoot onCancel={() => closePicker?.()}>
+          <div style={{ padding: "10px 14px 16px", minWidth: "500px", maxWidth: "680px" }}>
+            <h2>{tr("autoAddCollection")}</h2>
+            <DirectionalNavZone orientation="vertical" style={{ maxHeight: "56vh", overflowY: "auto" }}>
+              <ButtonItem
+                layout="below"
+                onClick={() => {
+                  closePicker?.();
+                  void applySettings(localFolders, localCompat, "");
+                }}
+              >
+                {localAutoCollection === "" ? "✓ " : ""}
+                {tr("noneOption")}
+              </ButtonItem>
+              {collections.map((c) => (
+                <ButtonItem
+                  key={c.id}
+                  layout="below"
+                  onClick={() => {
+                    closePicker?.();
+                    void applySettings(localFolders, localCompat, c.id);
+                  }}
+                >
+                  {localAutoCollection === c.id ? "✓ " : ""}
+                  {c.name} ({c.appIds.length})
+                </ButtonItem>
+              ))}
+            </DirectionalNavZone>
+          </div>
+        </ModalRoot>
+      );
+      showModal(<Picker />);
+    };
+
     const compatLabel = localCompat
       ? compatTools.find((x) => x.strToolName === localCompat)?.strDisplayName || localCompat
       : tr("steamDefault");
+    const autoColName = localAutoCollection
+      ? listUserCollections().find((c) => c.id === localAutoCollection)?.name || localAutoCollection
+      : tr("noneOption");
     const locked = saving || (busy && !scanning);
 
     return (
@@ -382,6 +659,7 @@ export function showSettingsModal({
                   </CompactIconButton>
                 </DirectionalNavZone>
               ))}
+
               <DirectionalNavZone
                 orientation="horizontal"
                 style={{
@@ -401,12 +679,67 @@ export function showSettingsModal({
                   </ActionButton>
                 )}
               </DirectionalNavZone>
+
+              {suggested.length > 0 && (
+                <>
+                  <div style={{ fontSize: "11px", fontWeight: 800, opacity: 0.72, margin: "4px 2px 0" }}>
+                    {tr("suggestedFolders")}
+                  </div>
+                  <DirectionalNavZone
+                    orientation="horizontal"
+                    style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}
+                  >
+                    {suggested.map((s) => (
+                      <ActionButton key={s.path} tone="success" onClick={() => addFolderPath(s.path)} disabled={locked}>
+                        {s.isRemovable ? <FaSdCard style={{ marginRight: "6px" }} /> : <FaPlus style={{ marginRight: "6px" }} />}
+                        {s.name}
+                      </ActionButton>
+                    ))}
+                  </DirectionalNavZone>
+                </>
+              )}
+
               <div style={{ fontSize: "12px", fontWeight: 800, opacity: 0.82, margin: "8px 2px 0" }}>
                 {tr("protonShortcutSettings")}
               </div>
               <ActionButton tone="primary" onClick={chooseCompat} disabled={locked}>
                 <span style={{ opacity: 0.72, marginRight: "5px" }}>{tr("defaultProton")}:</span>
                 <strong style={{ fontWeight: 800 }}>{compatLabel}</strong>
+              </ActionButton>
+
+              <ActionButton tone="primary" onClick={chooseAutoCollection} disabled={locked}>
+                <span style={{ opacity: 0.72, marginRight: "5px" }}>{tr("autoAddCollection")}:</span>
+                <strong style={{ fontWeight: 800 }}>{autoColName}</strong>
+              </ActionButton>
+
+              <div style={{ padding: "2px 4px" }}>
+                <ToggleField
+                  label={<span style={{ fontSize: "12px", fontWeight: 700 }}>{tr("cleanArtworkOnDelete")}</span>}
+                  description={<span style={{ fontSize: "10px", opacity: 0.68 }}>{tr("cleanArtworkOnDeleteDesc")}</span>}
+                  checked={localCleanArtwork}
+                  disabled={locked}
+                  onChange={(checked) => {
+                    setLocalCleanArtwork(checked);
+                    void applySettings(localFolders, localCompat, localAutoCollection, checked);
+                  }}
+                />
+              </div>
+
+              <div style={{ fontSize: "12px", fontWeight: 800, opacity: 0.82, margin: "6px 2px 0" }}>
+                {tr("backupsAndRestore")}
+              </div>
+              <ActionButton
+                tone="neutral"
+                onClick={() =>
+                  showBackupRestoreModal({
+                    defaultCompatTool: localCompat,
+                    onRestored: onRestoredFromBackup,
+                  })
+                }
+                disabled={locked}
+              >
+                <FaHistory style={{ marginRight: "7px" }} />
+                {tr("viewBackups")}
               </ActionButton>
             </DirectionalNavZone>
           </div>

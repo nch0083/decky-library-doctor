@@ -1,13 +1,13 @@
 import { DialogButton, ModalRoot, PanelSection, PanelSectionRow, ToggleField, showModal } from "@decky/ui";
 import { toaster } from "@decky/api";
 import { useMemo, useState } from "react";
-import { FaTrash } from "react-icons/fa";
-import { backupShortcuts, deleteGameDirectory } from "../api";
+import { FaSortAmountDown, FaSortAlphaDown, FaTrash } from "react-icons/fa";
+import { backupShortcuts, deleteArtworkForAppIds, deleteGameDirectory } from "../api";
 import { tr } from "../i18n";
 import { removeAppsFromAllCollections, removeShortcutsReliably } from "../steam";
 import type { StorageGame, StorageSummary } from "../types";
 import { actionColors, formatBytes, shortDisplayPath } from "../utils";
-import { ActionButton, CompactIconButton, DirectionalNavZone } from "./Common";
+import { ActionButton, CompactIconButton, DirectionalNavZone, QuickSearchInput } from "./Common";
 
 const GROUP_PAGE_SIZE = 30;
 
@@ -15,6 +15,7 @@ type StorageSectionProps = {
   storageSummary: StorageSummary | null;
   storageBusy: boolean;
   userHome: string;
+  cleanArtworkOnDelete: boolean;
   onLoadStorage: (force: boolean) => Promise<void>;
   onWaitShortcutsRemoved: (appIds: number[]) => Promise<void>;
   onAfterDelete: (removedAppIds: number[]) => Promise<void>;
@@ -24,6 +25,7 @@ export function StorageSection({
   storageSummary,
   storageBusy,
   userHome,
+  cleanArtworkOnDelete,
   onLoadStorage,
   onWaitShortcutsRemoved,
   onAfterDelete,
@@ -31,22 +33,35 @@ export function StorageSection({
   const [selectedStorage, setSelectedStorage] = useState<Set<string>>(new Set());
   const [openStorageGroups, setOpenStorageGroups] = useState<Set<string>>(new Set());
   const [groupLimits, setGroupLimits] = useState<Record<string, number>>({});
+  const [searchQuery, setSearchQuery] = useState("");
+  const [sortMode, setSortMode] = useState<"size" | "name">("size");
   const [deleting, setDeleting] = useState(false);
 
   const busy = storageBusy || deleting;
 
   const storageGroups = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
     const groups = [
       { key: "internal", label: tr("storageInternal"), games: [] as StorageGame[], bytes: 0 },
       { key: "removable", label: tr("storageRemovable"), games: [] as StorageGame[], bytes: 0 },
     ];
     for (const game of storageSummary?.games ?? []) {
+      if (q && !game.name.toLowerCase().includes(q) && !game.root.toLowerCase().includes(q)) {
+        continue;
+      }
       const target = game.storageRoot ? groups[1] : groups[0];
       target.games.push(game);
       target.bytes += game.sizeBytes;
     }
+    for (const g of groups) {
+      g.games.sort((a, b) =>
+        sortMode === "name"
+          ? a.name.localeCompare(b.name) || b.sizeBytes - a.sizeBytes
+          : b.sizeBytes - a.sizeBytes || a.name.localeCompare(b.name),
+      );
+    }
     return groups.filter((g) => g.games.length > 0);
-  }, [storageSummary]);
+  }, [storageSummary, searchQuery, sortMode]);
 
   const selectedStorageGames = useMemo(
     () => storageSummary?.games.filter((g) => selectedStorage.has(g.root)) ?? [],
@@ -88,6 +103,9 @@ export function StorageSection({
       if (appIds.length) {
         await removeAppsFromAllCollections(appIds);
         await removeShortcutsReliably(appIds);
+        if (cleanArtworkOnDelete) {
+          await deleteArtworkForAppIds(appIds);
+        }
         await onWaitShortcutsRemoved(appIds);
       }
 
@@ -96,7 +114,6 @@ export function StorageSection({
         for (const t of targets) next.delete(t.root);
         return next;
       });
-      // Reuse size cache for all remaining games; deleted directories were already invalidated in backend.
       await onLoadStorage(false);
       await onAfterDelete(appIds);
       toaster.toast({ title: tr("pluginName"), body: `${tr("storageFreed")} ${formatBytes(freed)}` });
@@ -232,25 +249,44 @@ export function StorageSection({
           </DirectionalNavZone>
 
           {storageSummary && (
-            <div
-              style={{
-                marginTop: "7px",
-                padding: "7px 9px",
-                borderRadius: "8px",
-                background: "rgba(255,255,255,.04)",
-                display: "flex",
-                justifyContent: "space-between",
-                gap: "8px",
-                fontSize: "11px",
-              }}
-            >
-              <span>
-                {storageSummary.games.length} {tr("storageGames")}
-              </span>
-              <strong>
-                {tr("storageTotal")} {formatBytes(storageSummary.totalBytes)}
-              </strong>
-            </div>
+            <>
+              <div
+                style={{
+                  marginTop: "7px",
+                  padding: "7px 9px",
+                  borderRadius: "8px",
+                  background: "rgba(255,255,255,.04)",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: "8px",
+                  fontSize: "11px",
+                }}
+              >
+                <span>
+                  {storageSummary.games.length} {tr("storageGames")}
+                </span>
+                <strong>
+                  {tr("storageTotal")} {formatBytes(storageSummary.totalBytes)}
+                </strong>
+              </div>
+              {storageSummary.games.length > 0 && (
+                <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <QuickSearchInput value={searchQuery} onChange={setSearchQuery} />
+                  </div>
+                  <div style={{ marginTop: "6px", flex: "0 0 auto" }}>
+                    <CompactIconButton
+                      label={sortMode === "size" ? tr("sortByName") : tr("sortBySize")}
+                      tone="neutral"
+                      onClick={() => setSortMode((m) => (m === "size" ? "name" : "size"))}
+                    >
+                      {sortMode === "size" ? <FaSortAmountDown /> : <FaSortAlphaDown />}
+                    </CompactIconButton>
+                  </div>
+                </div>
+              )}
+            </>
           )}
 
           {selectedStorageGames.length > 0 && (
@@ -293,9 +329,13 @@ export function StorageSection({
 
       {storageSummary &&
         storageGroups.map((group) => {
-          const open = openStorageGroups.has(group.key);
+          const open = openStorageGroups.has(group.key) || searchQuery.trim().length > 0;
           const limit = groupLimits[group.key] ?? GROUP_PAGE_SIZE;
           const remaining = Math.max(0, group.games.length - limit);
+          const selectableRoots = group.games.filter((g) => g.canDelete).map((g) => g.root);
+          const allSelectedInGroup =
+            selectableRoots.length > 0 && selectableRoots.every((r) => selectedStorage.has(r));
+
           return (
             <div
               key={group.key}
@@ -320,6 +360,28 @@ export function StorageSection({
                   </div>
                 </DialogButton>
               </PanelSectionRow>
+
+              {open && selectableRoots.length > 1 && (
+                <PanelSectionRow>
+                  <ActionButton
+                    tone="neutral"
+                    onClick={() =>
+                      setSelectedStorage((cur) => {
+                        const next = new Set(cur);
+                        if (allSelectedInGroup) {
+                          for (const r of selectableRoots) next.delete(r);
+                        } else {
+                          for (const r of selectableRoots) next.add(r);
+                        }
+                        return next;
+                      })
+                    }
+                    disabled={busy}
+                  >
+                    {allSelectedInGroup ? tr("clearSelection") : tr("selectAll")} ({selectableRoots.length})
+                  </ActionButton>
+                </PanelSectionRow>
+              )}
 
               {open &&
                 group.games.slice(0, limit).map((game) => (

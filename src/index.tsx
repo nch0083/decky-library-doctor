@@ -9,11 +9,13 @@ import {
 } from "@decky/ui";
 import { definePlugin, toaster } from "@decky/api";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FaStethoscope } from "react-icons/fa";
+import { FaStethoscope, FaSyncAlt, FaTrash } from "react-icons/fa";
 import manifest from "@decky/manifest";
 import {
   backupShortcuts,
   checkShortcutsPresent,
+  deleteArtworkForAppIds,
+  deleteOrphanArtwork,
   getArtworkPreview,
   getLibraryStorage,
   getScanResultJson,
@@ -27,6 +29,7 @@ import {
 import { CollectionCleanupSection } from "./components/CollectionCleanupSection";
 import {
   ActionButton,
+  CompactIconButton,
   DirectionalNavZone,
   PathWithBoldFilename,
   SectionToggle,
@@ -37,6 +40,7 @@ import { StorageSection } from "./components/StorageSection";
 import { UnregisteredSection } from "./components/UnregisteredSection";
 import { tr } from "./i18n";
 import {
+  addAppsToCollection,
   addExeShortcut,
   getGlobalCompatTools,
   removeAppsFromAllCollections,
@@ -53,7 +57,7 @@ import type {
   StorageSummary,
   UnregisteredGameGroup,
 } from "./types";
-import { actionColors, artworkText, scanPhaseLabel, shortDisplayPath, sleep } from "./utils";
+import { actionColors, artworkText, formatBytes, scanPhaseLabel, shortDisplayPath, sleep } from "./utils";
 
 const POST_REMOVE_DELAYS_MS = [300, 500, 800, 1200, 1600];
 
@@ -88,6 +92,8 @@ function Content() {
   const [artworkPreviews, setArtworkPreviews] = useState<Record<number, ArtworkPreviewBundle>>({});
   const [compatTools, setCompatTools] = useState<CompatibilityTool[]>([]);
   const [defaultCompatTool, setDefaultCompatTool] = useState("");
+  const [autoAddCollectionId, setAutoAddCollectionId] = useState("");
+  const [cleanArtworkOnDelete, setCleanArtworkOnDelete] = useState(true);
   const [openGroups, setOpenGroups] = useState<OpenGroupsState>(CLOSED_GROUPS);
   const [openDuplicateGames, setOpenDuplicateGames] = useState<Set<string>>(new Set());
   const [openUnregisteredGames, setOpenUnregisteredGames] = useState<Set<string>>(new Set());
@@ -106,6 +112,7 @@ function Content() {
   const sessionAddedPaths = useRef<Set<string>>(new Set());
   const activeScanIdRef = useRef<number>(0);
   const handledScanIdRef = useRef<number>(0);
+  const loadingArtworkIds = useRef<Set<number>>(new Set());
 
   const itemsByStatus = useMemo(() => {
     const byPath = (a: ShortcutItem, b: ShortcutItem) => a.exe.localeCompare(b.exe) || a.name.localeCompare(b.name);
@@ -121,12 +128,16 @@ function Content() {
       folders: string[],
       ignored: string[] = ignoredExecutables,
       compatTool: string = defaultCompatTool,
+      autoCollection: string = autoAddCollectionId,
+      cleanArtwork: boolean = cleanArtworkOnDelete,
     ) => {
       try {
-        const saved = await saveSettings(folders, ignored, compatTool);
+        const saved = await saveSettings(folders, ignored, compatTool, autoCollection, cleanArtwork);
         setWatchedFolders(saved.watchedFolders ?? []);
         setIgnoredExecutables(saved.ignoredExecutables ?? []);
         setDefaultCompatTool(saved.defaultCompatTool ?? "");
+        setAutoAddCollectionId(saved.autoAddCollectionId ?? "");
+        setCleanArtworkOnDelete(saved.cleanArtworkOnDelete ?? true);
         if (saved.userHome) setUserHome(saved.userHome);
         return saved;
       } catch (e) {
@@ -134,7 +145,7 @@ function Content() {
         return null;
       }
     },
-    [ignoredExecutables, defaultCompatTool],
+    [ignoredExecutables, defaultCompatTool, autoAddCollectionId, cleanArtworkOnDelete],
   );
 
   const commitScanResult = useCallback(async (data: ScanResult) => {
@@ -149,6 +160,8 @@ function Content() {
           a.path.localeCompare(b.path),
       );
     setResult({ ...data, unregisteredExecutables: visibleUnregistered });
+    setArtworkPreviews({});
+    loadingArtworkIds.current.clear();
     setSelected(new Set());
     setSelectedDuplicates(new Set());
     setSelectedUnregistered(new Set());
@@ -164,27 +177,30 @@ function Content() {
     setBusy(false);
   }, []);
 
-  const scan = useCallback(async () => {
-    if (scanInFlight.current) return;
-    scanInFlight.current = true;
-    setBusy(true);
-    setScanning(true);
-    setStoppingScan(false);
-    setResult(null);
-    setLastScanLabel(tr("notScannedYet"));
-    setSelected(new Set());
-    setSelectedDuplicates(new Set());
-    setSelectedUnregistered(new Set());
-    setSelectedIgnored(new Set());
-    try {
-      const started = await startScan();
-      activeScanIdRef.current = started.scanId;
-      handledScanIdRef.current = 0;
-    } catch (e) {
-      finishUiScan();
-      toaster.toast({ title: tr("pluginName"), body: tr("scanFailed", { error: String(e) }) });
-    }
-  }, [finishUiScan]);
+  const scan = useCallback(
+    async (forceFull = false) => {
+      if (scanInFlight.current) return;
+      scanInFlight.current = true;
+      setBusy(true);
+      setScanning(true);
+      setStoppingScan(false);
+      setResult(null);
+      setLastScanLabel(tr("notScannedYet"));
+      setSelected(new Set());
+      setSelectedDuplicates(new Set());
+      setSelectedUnregistered(new Set());
+      setSelectedIgnored(new Set());
+      try {
+        const started = await startScan(forceFull);
+        activeScanIdRef.current = started.scanId;
+        handledScanIdRef.current = 0;
+      } catch (e) {
+        finishUiScan();
+        toaster.toast({ title: tr("pluginName"), body: tr("scanFailed", { error: String(e) }) });
+      }
+    },
+    [finishUiScan],
+  );
 
   const requestStopScan = useCallback(async () => {
     if (!scanInFlight.current || stoppingScan) return;
@@ -242,7 +258,6 @@ function Content() {
     [storageBusy],
   );
 
-  // Initial settings & compat tools load
   useEffect(() => {
     let cancelled = false;
     void (async () => {
@@ -252,6 +267,8 @@ function Content() {
         setWatchedFolders(s.watchedFolders ?? []);
         setIgnoredExecutables(s.ignoredExecutables ?? []);
         setDefaultCompatTool(s.defaultCompatTool ?? "");
+        setAutoAddCollectionId(s.autoAddCollectionId ?? "");
+        setCleanArtworkOnDelete(s.cleanArtworkOnDelete ?? true);
         if (s.userHome) setUserHome(s.userHome);
       } catch (e) {
         if (!cancelled) {
@@ -267,7 +284,6 @@ function Content() {
     };
   }, []);
 
-  // Poll scan progress while scanning
   useEffect(() => {
     if (!scanning) {
       setScanStatus(null);
@@ -329,37 +345,86 @@ function Content() {
     };
   }, [scanning, commitScanResult, finishUiScan]);
 
-  // Load artwork previews for duplicate shortcuts
-  useEffect(() => {
-    if (!result) return;
-    const ids = Array.from(
-      new Set(
-        result.duplicateGroups.flatMap((g) =>
-          g.items.map((i) => i.appId).filter((id): id is number => id != null),
-        ),
-      ),
-    );
-    if (!ids.length) {
-      setArtworkPreviews({});
-      return;
+  const unregisteredGameGroups = useMemo<UnregisteredGameGroup[]>(() => {
+    const map = new Map<string, UnregisteredGameGroup>();
+    for (const exe of result?.unregisteredExecutables ?? []) {
+      const root = exe.gameRoot || exe.path.replace(/\/[^/]+$/, "") || exe.rootFolder;
+      const rootParts = root.split("/").filter(Boolean);
+      const name =
+        exe.gameName || (rootParts.length > 0 ? rootParts[rootParts.length - 1] : "") || exe.name.replace(/\.exe$/i, "");
+      const key = root.toLowerCase();
+      let g = map.get(key);
+      if (!g) {
+        g = { name, root, items: [] };
+        map.set(key, g);
+      }
+      g.items.push(exe);
     }
-    let cancelled = false;
-    setArtworkPreviews({});
-    void (async () => {
-      const p: Record<number, ArtworkPreviewBundle> = {};
-      for (const id of ids) {
-        try {
-          p[id] = await getArtworkPreview(id);
-        } catch (e) {
-          p[id] = { items: [], error: String(e) };
+    return Array.from(map.values())
+      .map((g) => ({
+        ...g,
+        items: g.items.sort((a, b) => b.candidateScore - a.candidateScore || a.name.localeCompare(b.name)),
+      }))
+      .sort((a, b) => a.root.localeCompare(b.root));
+  }, [result]);
+
+  const duplicateGameGroups = useMemo(() => {
+    const map = new Map<string, { name: string; root: string; groups: DuplicateGroup[] }>();
+    for (const dg of result?.duplicateGroups ?? []) {
+      const root = dg.gameRoot || dg.exe.replace(/\/[^/]+$/, "");
+      const rootParts = root.split("/").filter(Boolean);
+      const name =
+        dg.gameName || (rootParts.length > 0 ? rootParts[rootParts.length - 1] : "") || dg.items[0]?.name || tr("duplicates");
+      const key = root.toLowerCase();
+      let g = map.get(key);
+      if (!g) {
+        g = { name, root, groups: [] };
+        map.set(key, g);
+      }
+      g.groups.push(dg);
+    }
+    return Array.from(map.values()).sort((a, b) => a.root.localeCompare(b.root));
+  }, [result]);
+
+  // Lazy-load artwork previews only when a duplicate game group is expanded
+  useEffect(() => {
+    if (!result || openDuplicateGames.size === 0) return;
+    const idsToLoad: number[] = [];
+    for (const game of duplicateGameGroups) {
+      if (!openDuplicateGames.has(game.root)) continue;
+      for (const dg of game.groups) {
+        for (const item of dg.items) {
+          if (
+            item.appId != null &&
+            !artworkPreviews[item.appId] &&
+            !loadingArtworkIds.current.has(item.appId)
+          ) {
+            idsToLoad.push(item.appId);
+          }
         }
-        if (!cancelled) setArtworkPreviews({ ...p });
+      }
+    }
+    if (!idsToLoad.length) return;
+    let cancelled = false;
+    for (const id of idsToLoad) loadingArtworkIds.current.add(id);
+    void (async () => {
+      for (const id of idsToLoad) {
+        try {
+          const bundle = await getArtworkPreview(id);
+          if (!cancelled) {
+            setArtworkPreviews((cur) => ({ ...cur, [id]: bundle }));
+          }
+        } catch (e) {
+          if (!cancelled) {
+            setArtworkPreviews((cur) => ({ ...cur, [id]: { items: [], error: String(e) } }));
+          }
+        }
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [result]);
+  }, [result, openDuplicateGames, duplicateGameGroups, artworkPreviews]);
 
   const closeAllExpandableGroups = () => {
     setOpenGroups(CLOSED_GROUPS);
@@ -425,6 +490,28 @@ function Content() {
     });
   };
 
+  const autoSelectDuplicateCopies = () => {
+    const copies = new Set<number>();
+    for (const game of duplicateGameGroups) {
+      for (const dg of game.groups) {
+        const valid = dg.items.filter((i) => i.appId != null);
+        if (valid.length < 2) continue;
+        // Keep the shortcut with the most artwork, then launchOptions, then shortest name
+        const sorted = [...valid].sort((a, b) => {
+          const artDiff = (b.artwork?.count ?? 0) - (a.artwork?.count ?? 0);
+          if (artDiff !== 0) return artDiff;
+          const optsDiff = Number(Boolean(b.launchOptions)) - Number(Boolean(a.launchOptions));
+          if (optsDiff !== 0) return optsDiff;
+          return a.name.length - b.name.length;
+        });
+        for (let i = 1; i < sorted.length; i++) {
+          copies.add(sorted[i].appId!);
+        }
+      }
+    }
+    setSelectedDuplicates(copies);
+  };
+
   const toggleUnregistered = (path: string) =>
     setSelectedUnregistered((cur) => {
       const n = new Set(cur);
@@ -472,6 +559,9 @@ function Content() {
       }
       await removeAppsFromAllCollections(ids);
       await removeShortcutsReliably(ids);
+      if (cleanArtworkOnDelete) {
+        await deleteArtworkForAppIds(ids);
+      }
       toaster.toast({ title: tr("pluginName"), body: tr("removedRefreshing", { count: ids.length }) });
       await waitForShortcutsRemoved(ids);
       await refreshShortcutsInPlace();
@@ -494,18 +584,24 @@ function Content() {
     if (!targets.length) return;
     setBusy(true);
     let ok = 0;
+    const addedAppIds: number[] = [];
     const succeeded: string[] = [];
     const failed: string[] = [];
     try {
       for (const exe of targets) {
         try {
-          await addExeShortcut(exe, defaultCompatTool);
+          const appId = await addExeShortcut(exe, defaultCompatTool);
+          addedAppIds.push(appId);
           ok++;
           succeeded.push(exe.path);
           sessionAddedPaths.current.add(exe.path);
         } catch (e) {
           failed.push(`${exe.name}: ${String(e)}`);
         }
+      }
+      if (addedAppIds.length && autoAddCollectionId) {
+        await addAppsToCollection(autoAddCollectionId, addedAppIds);
+        setCollectionRefreshToken((n) => n + 1);
       }
       if (succeeded.length && result) {
         setResult({
@@ -535,7 +631,6 @@ function Content() {
     const nextIgnored = Array.from(new Set([...ignoredExecutables, ...paths]));
     const saved = await persistSettings(watchedFolders, nextIgnored);
     if (!saved) return;
-    // Update scan result in-place without triggering a full watched-folder rescan.
     const moved = result.unregisteredExecutables.filter((x) => pathSet.has(x.path));
     setResult({
       ...result,
@@ -587,46 +682,30 @@ function Content() {
     });
   };
 
-  const unregisteredGameGroups = useMemo<UnregisteredGameGroup[]>(() => {
-    const map = new Map<string, UnregisteredGameGroup>();
-    for (const exe of result?.unregisteredExecutables ?? []) {
-      const root = exe.gameRoot || exe.path.replace(/\/[^/]+$/, "") || exe.rootFolder;
-      const rootParts = root.split("/").filter(Boolean);
-      const name =
-        exe.gameName || (rootParts.length > 0 ? rootParts[rootParts.length - 1] : "") || exe.name.replace(/\.exe$/i, "");
-      const key = root.toLowerCase();
-      let g = map.get(key);
-      if (!g) {
-        g = { name, root, items: [] };
-        map.set(key, g);
-      }
-      g.items.push(exe);
+  const handleCleanOrphanArtwork = async () => {
+    const files = result?.orphanArtwork?.files ?? [];
+    if (!files.length || busy) return;
+    setBusy(true);
+    try {
+      const res = await deleteOrphanArtwork(files.map((f) => f.path));
+      setResult((cur) =>
+        cur
+          ? {
+              ...cur,
+              orphanArtwork: { count: 0, totalBytes: 0, files: [] },
+            }
+          : cur,
+      );
+      toaster.toast({
+        title: tr("pluginName"),
+        body: tr("orphanArtworkCleaned", { count: res.deleted, size: formatBytes(res.freedBytes) }),
+      });
+    } catch (e) {
+      toaster.toast({ title: tr("pluginName"), body: String(e) });
+    } finally {
+      setBusy(false);
     }
-    return Array.from(map.values())
-      .map((g) => ({
-        ...g,
-        items: g.items.sort((a, b) => b.candidateScore - a.candidateScore || a.name.localeCompare(b.name)),
-      }))
-      .sort((a, b) => a.root.localeCompare(b.root));
-  }, [result]);
-
-  const duplicateGameGroups = useMemo(() => {
-    const map = new Map<string, { name: string; root: string; groups: DuplicateGroup[] }>();
-    for (const dg of result?.duplicateGroups ?? []) {
-      const root = dg.gameRoot || dg.exe.replace(/\/[^/]+$/, "");
-      const rootParts = root.split("/").filter(Boolean);
-      const name =
-        dg.gameName || (rootParts.length > 0 ? rootParts[rootParts.length - 1] : "") || dg.items[0]?.name || tr("duplicates");
-      const key = root.toLowerCase();
-      let g = map.get(key);
-      if (!g) {
-        g = { name, root, groups: [] };
-        map.set(key, g);
-      }
-      g.groups.push(dg);
-    }
-    return Array.from(map.values()).sort((a, b) => a.root.localeCompare(b.root));
-  }, [result]);
+  };
 
   const visibleDuplicateSelection = useMemo(() => {
     const ids = new Set(
@@ -637,26 +716,40 @@ function Content() {
     return Array.from(selectedDuplicates).filter((id) => ids.has(id));
   }, [duplicateGameGroups, selectedDuplicates]);
 
-  // Keep unregistered selections across all game groups (consistent with duplicate selection)
   const visibleUnregisteredSelection = useMemo(() => {
     const validPaths = new Set((result?.unregisteredExecutables ?? []).map((x) => x.path));
     return Array.from(selectedUnregistered).filter((path) => validPaths.has(path));
   }, [result, selectedUnregistered]);
 
+  const selectableMissingIds = useMemo(
+    () => itemsByStatus.missing.map((x) => x.appId).filter((id): id is number => id != null),
+    [itemsByStatus.missing],
+  );
+  const allMissingSelected =
+    selectableMissingIds.length > 0 && selectableMissingIds.every((id) => selected.has(id));
+
   const openSettings = () => {
     showSettingsModal({
       watchedFolders,
       defaultCompatTool,
+      autoAddCollectionId,
+      cleanArtworkOnDelete,
       compatTools,
       userHome,
       busy,
       scanning,
-      onSave: async (nextFolders, nextCompat, foldersChanged) => {
+      onSave: async (nextFolders, nextCompat, nextAutoCollection, nextCleanArtwork, foldersChanged) => {
         if (scanInFlight.current) {
           await requestStopScan();
           await waitForScanIdle();
         }
-        const saved = await persistSettings(nextFolders, ignoredExecutables, nextCompat);
+        const saved = await persistSettings(
+          nextFolders,
+          ignoredExecutables,
+          nextCompat,
+          nextAutoCollection,
+          nextCleanArtwork,
+        );
         if (saved && foldersChanged) {
           setResult(null);
           setLastScanLabel(tr("notScannedYet"));
@@ -668,6 +761,10 @@ function Content() {
           setCollectionRefreshToken((n) => n + 1);
         }
         return saved;
+      },
+      onRestoredFromBackup: async () => {
+        setCollectionRefreshToken((n) => n + 1);
+        await refreshShortcutsInPlace();
       },
     });
   };
@@ -721,9 +818,19 @@ function Content() {
                 {stoppingScan ? tr("stoppingScan") : tr("stopScan")}
               </ActionButton>
             ) : (
-              <ActionButton tone="primary" onClick={() => void scan()} disabled={busy}>
-                {tr("scanNow")}
-              </ActionButton>
+              <DirectionalNavZone
+                orientation="horizontal"
+                style={{ display: "flex", alignItems: "center", gap: "6px", width: "100%" }}
+              >
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <ActionButton tone="primary" onClick={() => void scan(false)} disabled={busy}>
+                    {tr("scanNow")}
+                  </ActionButton>
+                </div>
+                <CompactIconButton label={tr("fullRescan")} tone="neutral" onClick={() => void scan(true)} disabled={busy}>
+                  <FaSyncAlt />
+                </CompactIconButton>
+              </DirectionalNavZone>
             )}
 
             {scanning && scanStatus && (
@@ -954,6 +1061,7 @@ function Content() {
         storageSummary={storageSummary}
         storageBusy={storageBusy}
         userHome={userHome}
+        cleanArtworkOnDelete={cleanArtworkOnDelete}
         onLoadStorage={loadStorage}
         onWaitShortcutsRemoved={waitForShortcutsRemoved}
         onAfterDelete={handleAfterExternalDelete}
@@ -963,6 +1071,7 @@ function Content() {
         userHome={userHome}
         externalRefreshToken={collectionRefreshToken}
         disabled={busy && !scanning}
+        cleanArtworkOnDelete={cleanArtworkOnDelete}
         onWaitShortcutsRemoved={waitForShortcutsRemoved}
         onAfterDelete={handleAfterCollectionDelete}
       />
@@ -981,6 +1090,19 @@ function Content() {
             </PanelSectionRow>
             {openGroups.missing && (
               <>
+                {selectableMissingIds.length > 1 && (
+                  <PanelSectionRow>
+                    <ActionButton
+                      tone="neutral"
+                      onClick={() =>
+                        setSelected(allMissingSelected ? new Set() : new Set(selectableMissingIds))
+                      }
+                      disabled={busy}
+                    >
+                      {allMissingSelected ? tr("clearSelection") : tr("selectAll")} ({selectableMissingIds.length})
+                    </ActionButton>
+                  </PanelSectionRow>
+                )}
                 {renderShortcutRows(itemsByStatus.missing)}
                 {selected.size > 0 && (
                   <PanelSectionRow>
@@ -1039,6 +1161,11 @@ function Content() {
               >
                 {tr("duplicateGroups")} ({duplicateGameGroups.length})
               </div>
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ActionButton tone="warning" onClick={autoSelectDuplicateCopies} disabled={busy}>
+                {tr("autoSelectDuplicateCopies")}
+              </ActionButton>
             </PanelSectionRow>
             {duplicateGameGroups.map((game) => {
               const gameOpen = openDuplicateGames.has(game.root);
@@ -1168,6 +1295,25 @@ function Content() {
             )}
           </PanelSection>
         </div>
+      )}
+
+      {result && result.orphanArtwork && result.orphanArtwork.count > 0 && (
+        <PanelSection title={tr("orphanArtwork")}>
+          <PanelSectionRow>
+            <div style={{ width: "100%" }}>
+              <div style={{ fontSize: "10.5px", opacity: 0.72, padding: "2px 4px 4px" }}>
+                {tr("orphanArtworkDesc", {
+                  count: result.orphanArtwork.count,
+                  size: formatBytes(result.orphanArtwork.totalBytes),
+                })}
+              </div>
+              <ActionButton tone="danger" onClick={() => void handleCleanOrphanArtwork()} disabled={busy}>
+                <FaTrash style={{ marginRight: "6px" }} />
+                {tr("cleanOrphanArtwork", { size: formatBytes(result.orphanArtwork.totalBytes) })}
+              </ActionButton>
+            </div>
+          </PanelSectionRow>
+        </PanelSection>
       )}
 
       {result && (

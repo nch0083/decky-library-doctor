@@ -1,5 +1,5 @@
 import { tr } from "./i18n";
-import type { CompatibilityTool, UnregisteredExecutable, UserCollectionSummary } from "./types";
+import type { BackupShortcutEntry, CompatibilityTool, UnregisteredExecutable, UserCollectionSummary } from "./types";
 import { sleep } from "./utils";
 
 const MULTI_REMOVE_GAP_MS = 260;
@@ -301,8 +301,43 @@ async function createShortcut(name: string, exePath: string): Promise<number> {
   throw new Error(tr("steamRejected", { name }));
 }
 
-export async function addExeShortcut(exe: UnregisteredExecutable, defaultCompatTool: string): Promise<number> {
-  const name = exe.name.replace(/\.exe$/i, "") || exe.name;
+export async function addAppsToCollection(collectionId: string, appIds: number[]): Promise<void> {
+  if (!collectionId || !appIds.length) return;
+  const appStore = (window as any)?.appStore;
+  if (!appStore?.GetAppOverviewByAppID) return;
+  try {
+    const collection = getRawUserCollections().find(
+      (c) => String(c?.id ?? c?.m_strId ?? "") === collectionId,
+    );
+    if (!collection) return;
+    const overviews = Array.from(new Set(appIds.map((id) => id >>> 0)))
+      .map((id) => {
+        try {
+          return appStore.GetAppOverviewByAppID(id);
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+    if (!overviews.length) return;
+    const target = collection?.AsDragDropCollection?.() ?? collection;
+    if (typeof target?.AddApps === "function") {
+      target.AddApps(overviews);
+      if (typeof collection?.Save === "function") {
+        await collection.Save();
+      }
+    }
+  } catch (error) {
+    console.warn("[Library Doctor] could not add apps to collection", error);
+  }
+}
+
+export async function addExeShortcut(
+  exe: UnregisteredExecutable,
+  defaultCompatTool: string,
+  customName?: string,
+): Promise<number> {
+  const name = (customName || exe.suggestedName || exe.name.replace(/\.exe$/i, "") || exe.name).trim();
   const path = stripQuotes(exe.path);
   const appId = await createShortcut(name, path);
   await waitForOverview(appId);
@@ -336,5 +371,48 @@ export async function addExeShortcut(exe: UnregisteredExecutable, defaultCompatT
   if (readBack !== path) {
     console.warn(`[LibraryDoctor] ${tr("shortcutUnverified", { name })}: ${readBack}`);
   }
+  return appId;
+}
+
+export async function restoreShortcutEntry(
+  entry: BackupShortcutEntry,
+  defaultCompatTool: string,
+): Promise<number> {
+  const name = (entry.name || "Restored shortcut").trim();
+  const path = stripQuotes(entry.exe);
+  const appId = await createShortcut(name, path);
+  await waitForOverview(appId);
+  const apps = SteamClient.Apps as any;
+  const startDir = stripQuotes(entry.startDir || "") || path.replace(/\/[^/]+$/, "") || "/";
+  try {
+    apps.SetShortcutName(appId, name);
+  } catch {
+    // ignore
+  }
+  try {
+    apps.SetShortcutExe(appId, quoteOnce(path));
+  } catch {
+    // ignore
+  }
+  try {
+    apps.SetShortcutStartDir(appId, startDir);
+  } catch {
+    // ignore
+  }
+  if (entry.launchOptions) {
+    try {
+      apps.SetShortcutLaunchOptions(appId, entry.launchOptions);
+    } catch {
+      // ignore
+    }
+  }
+  if (defaultCompatTool) {
+    try {
+      apps.SpecifyCompatTool(appId, defaultCompatTool);
+    } catch {
+      // ignore
+    }
+  }
+  await sleep(250);
   return appId;
 }

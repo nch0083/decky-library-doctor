@@ -1,12 +1,12 @@
 import { DialogButton, Field, ModalRoot, PanelSectionRow, ToggleField, showModal } from "@decky/ui";
 import { toaster } from "@decky/api";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { FaTrash } from "react-icons/fa";
 import { deleteGameDirectory, getFolderDeleteInfo } from "../api";
 import { tr } from "../i18n";
 import type { UnregisteredGameGroup } from "../types";
 import { actionColors, formatBytes, scoreMeta } from "../utils";
-import { ActionButton, DirectionalNavZone, PathWithBoldFilename } from "./Common";
+import { ActionButton, DirectionalNavZone, PathWithBoldFilename, QuickSearchInput } from "./Common";
 
 const MAX_UNREGISTERED_VISIBLE = 120;
 
@@ -42,6 +42,24 @@ export function UnregisteredSection({
   onFolderDeleted,
 }: UnregisteredSectionProps) {
   const [deletingFolder, setDeletingFolder] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+
+  const filteredGroups = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return groups;
+    return groups
+      .map((g) => {
+        if (g.name.toLowerCase().includes(q) || g.root.toLowerCase().includes(q)) return g;
+        const matching = g.items.filter(
+          (item) =>
+            item.name.toLowerCase().includes(q) ||
+            (item.suggestedName && item.suggestedName.toLowerCase().includes(q)) ||
+            item.path.toLowerCase().includes(q),
+        );
+        return matching.length ? { ...g, items: matching } : null;
+      })
+      .filter((g): g is UnregisteredGameGroup => g !== null);
+  }, [groups, searchQuery]);
 
   const handleRequestDeleteFolder = async (group: UnregisteredGameGroup) => {
     const first = group.items[0];
@@ -128,20 +146,23 @@ export function UnregisteredSection({
   return (
     <>
       <PanelSectionRow>
-        <div
-          style={{
-            fontSize: "13.5px",
-            fontWeight: 800,
-            padding: "4px 6px 2px",
-            borderLeft: `3px solid ${actionColors.success}`,
-          }}
-        >
-          {tr("unregisteredGames")} ({totalCount})
+        <div style={{ width: "100%" }}>
+          <div
+            style={{
+              fontSize: "13.5px",
+              fontWeight: 800,
+              padding: "4px 6px 2px",
+              borderLeft: `3px solid ${actionColors.success}`,
+            }}
+          >
+            {tr("unregisteredGames")} ({totalCount})
+          </div>
+          {groups.length > 3 && <QuickSearchInput value={searchQuery} onChange={setSearchQuery} />}
         </div>
       </PanelSectionRow>
 
-      {groups.map((group) => {
-        const gameOpen = openGames.has(group.root);
+      {filteredGroups.map((group) => {
+        const gameOpen = openGames.has(group.root) || searchQuery.trim().length > 0;
         const groupSelectedCount = group.items.filter((i) => selectedPaths.has(i.path)).length;
         return (
           <div
@@ -199,6 +220,9 @@ export function UnregisteredSection({
                 {group.items.slice(0, MAX_UNREGISTERED_VISIBLE).map((exe) => {
                   const meta = scoreMeta(exe);
                   const checked = selectedPaths.has(exe.path);
+                  const showSuggested =
+                    exe.suggestedName &&
+                    exe.suggestedName.toLowerCase() !== exe.name.replace(/\.exe$/i, "").toLowerCase();
                   return (
                     <PanelSectionRow key={exe.path}>
                       <div
@@ -213,7 +237,16 @@ export function UnregisteredSection({
                         }}
                       >
                         <ToggleField
-                          label={<span style={{ fontSize: "11px", fontWeight: 700 }}>{exe.name}</span>}
+                          label={
+                            <span style={{ fontSize: "11px", fontWeight: 700 }}>
+                              {exe.name}
+                              {showSuggested && (
+                                <span style={{ color: actionColors.success, marginLeft: "5px" }}>
+                                  → {exe.suggestedName}
+                                </span>
+                              )}
+                            </span>
+                          }
                           description={`${meta.rating} · ${meta.label}`}
                           checked={checked}
                           disabled={disabled}
