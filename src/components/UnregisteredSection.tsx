@@ -21,8 +21,8 @@ type UnregisteredSectionProps = {
   userHome: string;
   onToggleGame: (root: string) => void;
   onToggleExe: (path: string) => void;
+  onSelectRecommended: (paths: string[]) => void;
   onAddSelected: (paths: string[]) => Promise<void>;
-  onMarkNotGame: (paths: string[]) => Promise<void>;
   onFolderDeleted: (deletedRoot: string) => void;
 };
 
@@ -37,8 +37,8 @@ export function UnregisteredSection({
   userHome,
   onToggleGame,
   onToggleExe,
+  onSelectRecommended,
   onAddSelected,
-  onMarkNotGame,
   onFolderDeleted,
 }: UnregisteredSectionProps) {
   const [deletingFolder, setDeletingFolder] = useState(false);
@@ -143,6 +143,19 @@ export function UnregisteredSection({
 
   const disabled = busy || deletingFolder;
 
+  const handleSelectRecommended = () => {
+    const recommended: string[] = [];
+    for (const g of filteredGroups) {
+      const best = g.items.find((x) => x.candidateScore >= 70);
+      if (best) recommended.push(best.path);
+    }
+    onSelectRecommended(recommended);
+    toaster.toast({
+      title: tr("pluginName"),
+      body: recommended.length > 0 ? tr("recommendedExesSelected", { count: recommended.length }) : tr("noRecommendedExes"),
+    });
+  };
+
   return (
     <>
       <PanelSectionRow>
@@ -158,6 +171,11 @@ export function UnregisteredSection({
             {tr("unregisteredGames")} ({totalCount})
           </div>
           {groups.length > 3 && <QuickSearchInput value={searchQuery} onChange={setSearchQuery} />}
+          {filteredGroups.length > 0 && (
+            <ActionButton tone="success" onClick={handleSelectRecommended} disabled={disabled}>
+              {tr("selectRecommendedExes")}
+            </ActionButton>
+          )}
         </div>
       </PanelSectionRow>
 
@@ -284,18 +302,11 @@ export function UnregisteredSection({
       })}
 
       {visibleSelection.length > 0 && (
-        <>
-          <PanelSectionRow>
-            <ActionButton tone="success" onClick={() => void onAddSelected(visibleSelection)} disabled={disabled}>
-              {tr("addSelectedToSteam", { count: visibleSelection.length })}
-            </ActionButton>
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <ActionButton tone="neutral" onClick={() => void onMarkNotGame(visibleSelection)} disabled={disabled}>
-              {tr("markSelectedNotGame", { count: visibleSelection.length })}
-            </ActionButton>
-          </PanelSectionRow>
-        </>
+        <PanelSectionRow>
+          <ActionButton tone="success" onClick={() => void onAddSelected(visibleSelection)} disabled={disabled}>
+            {tr("addSelectedToSteam", { count: visibleSelection.length })}
+          </ActionButton>
+        </PanelSectionRow>
       )}
 
       {truncated && (

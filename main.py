@@ -89,21 +89,13 @@ class Plugin:
                 if value and value not in watched_folders:
                     watched_folders.append(value)
 
-            ignored = []
-            raw_ignored = data.get("ignoredExecutables", [])
-            if isinstance(raw_ignored, list):
-                for value in raw_ignored:
-                    normalized = self._scan_path(str(value or ""))
-                    if normalized and normalized not in ignored:
-                        ignored.append(normalized)
-
             clean_art = data.get("cleanArtworkOnDelete")
             if not isinstance(clean_art, bool):
                 clean_art = True
 
             return {
                 "watchedFolders": watched_folders,
-                "ignoredExecutables": ignored,
+                "ignoredExecutables": [],
                 "defaultCompatTool": str(data.get("defaultCompatTool", defaults["defaultCompatTool"]) or ""),
                 "autoAddCollectionId": str(data.get("autoAddCollectionId", "") or ""),
                 "cleanArtworkOnDelete": clean_art,
@@ -402,12 +394,14 @@ class Plugin:
         p = Path(target)
         if not p.exists():
             self._invalidate_size_cache([target])
+            self._invalidate_scan_index([target])
             return {"success": True, "path": target, "alreadyMissing": True}
         if not p.is_dir():
             return {"success": False, "error": "Deletion target is not a directory.", "path": target}
         try:
             shutil.rmtree(p)
             self._invalidate_size_cache([target])
+            self._invalidate_scan_index([target])
             return {"success": True, "path": target, "alreadyMissing": False}
         except Exception as exc:
             decky.logger.exception("Failed deleting game directory %s: %s", target, exc)
@@ -435,18 +429,9 @@ class Plugin:
             if value and value not in cleaned:
                 cleaned.append(value)
 
-        ignored = []
-        if isinstance(ignored_executables, list):
-            for value in ignored_executables:
-                normalized = self._scan_path(str(value or ""))
-                if normalized and normalized not in ignored:
-                    ignored.append(normalized)
-        else:
-            ignored = self._load_settings().get("ignoredExecutables", [])
-
         settings = {
             "watchedFolders": cleaned,
-            "ignoredExecutables": ignored,
+            "ignoredExecutables": [],
             "defaultCompatTool": str(default_compat_tool or ""),
             "autoAddCollectionId": str(auto_add_collection_id or ""),
             "cleanArtworkOnDelete": bool(clean_artwork_on_delete),
@@ -647,12 +632,32 @@ class Plugin:
 
     def _registered_game_roots(self, registered_exes, watched_folder: Path):
         roots = set()
+        watched_lex = self._scan_path(str(watched_folder))
+        watched_canon = self._canonical_path(str(watched_folder))
+        watched_candidates = []
+        if watched_lex:
+            watched_candidates.append((Path(watched_lex), watched_lex))
+        if watched_canon and watched_canon != watched_lex:
+            watched_candidates.append((Path(watched_canon), watched_canon))
+
         for exe in registered_exes:
             if not exe:
                 continue
-            root, _confidence = self._infer_game_root(exe, watched_folder)
-            if root:
-                roots.add(self._scan_path(root))
+            exe_lex = self._scan_path(exe)
+            exe_canon = self._canonical_path(exe)
+            for wf_path, wf_str in watched_candidates:
+                for exe_str in (exe_lex, exe_canon):
+                    if not exe_str:
+                        continue
+                    root, _confidence = self._infer_game_root(exe_str, wf_path)
+                    if not root:
+                        continue
+                    scanned_root = self._scan_path(root)
+                    if scanned_root and scanned_root != wf_str:
+                        roots.add(scanned_root)
+                        canon_root = self._canonical_path(scanned_root)
+                        if canon_root and canon_root != watched_canon:
+                            roots.add(canon_root)
         return roots
 
     def _game_candidate_score(self, path: Path):
@@ -1061,9 +1066,59 @@ class Plugin:
         tmp.write_text(json.dumps(index, ensure_ascii=True, separators=(",", ":")), encoding="utf-8")
         tmp.replace(path)
 
+    def _invalidate_scan_index(self, paths):
+        normalized = []
+        for p in paths:
+            if not p:
+                continue
+            s = self._scan_path(p)
+            c = self._canonical_path(p)
+            if s:
+                normalized.append(s)
+            if c and c not in normalized:
+                normalized.append(c)
+        if not normalized:
+            return
+        path = self._scan_index_file()
+        if not path.exists():
+            return
+        index = self._load_scan_index()
+        roots = index.get("roots", {})
+        if not roots:
+            return
+        removed = False
+        for key in list(roots):
+            for target in normalized:
+                if key == target or key.startswith(target + os.sep) or target.startswith(key + os.sep):
+                    del roots[key]
+                    removed = True
+                    break
+        if removed:
+            try:
+                self._save_scan_index(index)
+            except Exception as exc:
+                decky.logger.warning("Could not save invalidated scan index: %s", exc)
+
+    def _is_scan_index_entry_fresh(self, cached, mtime_ns: int) -> bool:
+        if mtime_ns <= 0 or not isinstance(cached, dict):
+            return False
+        if cached.get("mtimeNs") != mtime_ns or not isinstance(cached.get("exes"), list):
+            return False
+        dirs = cached.get("dirs")
+        if not isinstance(dirs, dict):
+            return False
+        for sub_path, expected_mtime in dirs.items():
+            try:
+                if int(os.stat(sub_path, follow_symlinks=False).st_mtime_ns) != expected_mtime:
+                    return False
+            except OSError:
+                return False
+        return True
+
     def _walk_subtree_exes(self, root_dir: Path, watched_folder: Path, errors, cancel_event, update_progress, counters):
-        """Walk one game subtree and return all non-helper .exe file paths."""
+        """Walk one game subtree and return (exes, dir_mtimes)."""
         found = []
+        dir_mtimes = {}
         pending = [(root_dir, 0)]
         visited_dirs = set()
         max_depth = 16
@@ -1106,6 +1161,10 @@ class Plugin:
                 if current_key in visited_dirs:
                     continue
                 visited_dirs.add(current_key)
+                try:
+                    dir_mtimes[self._scan_path(str(current))] = int(os.stat(current, follow_symlinks=False).st_mtime_ns)
+                except OSError:
+                    pass
                 with os.scandir(current) as entries:
                     for entry in entries:
                         if cancel_event is not None and cancel_event.is_set():
@@ -1134,7 +1193,7 @@ class Plugin:
                             errors.append(f"{entry.path}: {exc}")
             except (PermissionError, FileNotFoundError, OSError) as exc:
                 errors.append(f"{current}: {exc}")
-        return found
+        return found, dir_mtimes
 
     def _scan_unregistered_exes(
         self,
@@ -1149,7 +1208,8 @@ class Plugin:
             return [], None, False, False
 
         registered_paths = [self._scan_path(path) for path in registered_exes if path]
-        registered = set(registered_paths)
+        registered_canon = {self._canonical_path(path) for path in registered_exes if path}
+        registered = set(registered_paths) | registered_canon
         discovered_by_path = {}
         errors = []
         truncated = False
@@ -1158,6 +1218,7 @@ class Plugin:
         index = self._load_scan_index()
         index_roots = index.setdefault("roots", {})
         index_changed = False
+        seen_index_roots = set()
 
         def update_progress(current_folder="", root_folder=""):
             if scan_id is None:
@@ -1193,8 +1254,9 @@ class Plugin:
                 errors.append(f"Not a folder: {folder}")
                 continue
 
-            registered_game_roots = self._registered_game_roots(registered_paths, folder)
+            registered_game_roots = self._registered_game_roots(registered_exes, folder)
             root_path_str = self._scan_path(str(folder))
+            root_canon_str = self._canonical_path(str(folder))
             update_progress(folder, folder)
 
             def consider_exe_path(candidate_path: str):
@@ -1208,12 +1270,19 @@ class Plugin:
                         return
                 except (ValueError, OSError):
                     return
-                if candidate_path in registered or candidate_path in discovered_by_path:
+                cand_canon = self._canonical_path(candidate_path)
+                if candidate_path in registered or cand_canon in registered or candidate_path in discovered_by_path:
                     return
 
                 inferred_root, _confidence = self._infer_game_root(candidate_path, folder)
-                if inferred_root and self._scan_path(inferred_root) in registered_game_roots:
-                    return
+                if inferred_root:
+                    inferred_scan = self._scan_path(inferred_root)
+                    inferred_canon = self._canonical_path(inferred_root)
+                    if (
+                        (inferred_scan and inferred_scan != root_path_str and inferred_scan in registered_game_roots)
+                        or (inferred_canon and inferred_canon != root_canon_str and inferred_canon in registered_game_roots)
+                    ):
+                        return
 
                 score, score_label = self._game_candidate_score(path)
                 group_root = self._scan_path(inferred_root) if inferred_root else self._scan_path(str(path.parent))
@@ -1277,24 +1346,19 @@ class Plugin:
                 if truncated or (cancel_event is not None and cancel_event.is_set()):
                     break
                 dir_path = self._scan_path(dir_entry.path)
+                seen_index_roots.add(dir_path)
                 try:
                     mtime_ns = int(dir_entry.stat(follow_symlinks=False).st_mtime_ns)
                 except OSError:
                     mtime_ns = -1
 
                 cached = index_roots.get(dir_path)
-                if (
-                    not force_full
-                    and mtime_ns > 0
-                    and isinstance(cached, dict)
-                    and cached.get("mtimeNs") == mtime_ns
-                    and isinstance(cached.get("exes"), list)
-                ):
+                if not force_full and self._is_scan_index_entry_fresh(cached, mtime_ns):
                     counters["visited"] += 1
                     exe_list = cached["exes"]
                     counters["exes"] += len(exe_list)
                 else:
-                    exe_list = self._walk_subtree_exes(
+                    exe_list, dir_mtimes = self._walk_subtree_exes(
                         Path(dir_path),
                         folder,
                         errors,
@@ -1303,7 +1367,11 @@ class Plugin:
                         counters,
                     )
                     if not (cancel_event is not None and cancel_event.is_set()) and mtime_ns > 0:
-                        index_roots[dir_path] = {"mtimeNs": mtime_ns, "exes": exe_list}
+                        index_roots[dir_path] = {
+                            "mtimeNs": mtime_ns,
+                            "dirs": dir_mtimes,
+                            "exes": exe_list,
+                        }
                         index_changed = True
 
                 for exe_path in exe_list:
@@ -1315,6 +1383,11 @@ class Plugin:
                 break
 
         cancelled = bool(cancel_event is not None and cancel_event.is_set())
+        if not cancelled and not truncated:
+            for stale_key in list(index_roots):
+                if stale_key not in seen_index_roots:
+                    del index_roots[stale_key]
+                    index_changed = True
         if index_changed and not cancelled:
             try:
                 self._save_scan_index(index)
@@ -1457,7 +1530,8 @@ class Plugin:
             cache_changed = False
             for root, group in grouped.items():
                 exists = os.path.isdir(root)
-                if exists:
+                ok, reason, safe_root = self._validate_delete_target(root, group["exe"])
+                if exists and ok:
                     size_bytes, checked_at, use_cache, changed = self._get_cached_folder_size(
                         root,
                         cache_entries,
@@ -1470,11 +1544,10 @@ class Plugin:
                     size_bytes = 0
                     checked_at = now
                     use_cache = False
-                    if root in cache_entries:
+                    if not exists and root in cache_entries:
                         del cache_entries[root]
                         cache_changed = True
 
-                ok, reason, safe_root = self._validate_delete_target(root, group["exe"])
                 names = list(dict.fromkeys(group["names"]))
                 app_ids = list(dict.fromkeys(group["appIds"]))
                 result.append({
@@ -1637,22 +1710,8 @@ class Plugin:
             force_full=force_full,
         )
 
-        set_phase("filter_ignored", f"{len(unregistered)} discovered EXE(s)")
-        ignored_set = set()
-        for raw_ignored in settings.get("ignoredExecutables", []):
-            if not raw_ignored:
-                continue
-            lexical = self._scan_path(raw_ignored)
-            if lexical:
-                ignored_set.add(lexical)
-            canonical = self._canonical_path(raw_ignored)
-            if canonical:
-                ignored_set.add(canonical)
-
-        ignored = [x for x in unregistered if x.get("path", "") in ignored_set]
-        unregistered = [x for x in unregistered if x.get("path", "") not in ignored_set]
-
-        set_phase("build_result", f"{len(unregistered)} unregistered / {len(ignored)} ignored")
+        ignored = []
+        set_phase("build_result", f"{len(unregistered)} unregistered")
         orphan_artwork = self._scan_orphan_artwork_sync(items)
         result = {
             "total": len(items),

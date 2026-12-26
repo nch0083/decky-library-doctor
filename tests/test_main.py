@@ -242,25 +242,34 @@ class LibraryDoctorBackendTests(unittest.TestCase):
         self.assertTrue(presence_after["allRemoved"])
         self.assertEqual(presence_after["remaining"], [])
 
-    def test_symlink_watched_folder_ignored_executables_match(self):
+    def test_symlink_watched_folder_suppresses_registered_game_and_clears_ignored(self):
         real_games = self.root / "real_storage" / "Games"
         game_folder = real_games / "SymlinkGame"
         game_folder.mkdir(parents=True)
-        (game_folder / "HelperTool.exe").write_bytes(b"H")
-        (game_folder / "Play.exe").write_bytes(b"P")
+        main_exe = game_folder / "Play.exe"
+        helper_exe = game_folder / "HelperTool.exe"
+        main_exe.write_bytes(b"P")
+        helper_exe.write_bytes(b"H")
+
+        other_folder = real_games / "OtherUnregistered"
+        other_folder.mkdir(parents=True)
+        (other_folder / "Other.exe").write_bytes(b"O")
 
         link_games = self.user_home / "GamesLink"
         link_games.symlink_to(real_games)
 
-        lexical_ignored = str(link_games / "SymlinkGame" / "HelperTool.exe")
-        asyncio.run(self.plugin.save_settings([str(link_games)], [lexical_ignored], ""))
-        self._write_vdf([])
+        # Even if legacy ignoredExecutables is passed, it is cleared; and registering main_exe
+        # (via canonical path) suppresses ALL executables in SymlinkGame even when watched via symlink.
+        saved = asyncio.run(self.plugin.save_settings([str(link_games)], [str(other_folder / "Other.exe")], ""))
+        self.assertEqual(saved["ignoredExecutables"], [])
+        self._write_vdf([
+            {"appid": 0x80005001, "name": "Symlink Game", "exe": str(main_exe), "start_dir": str(game_folder)},
+        ])
 
         scan_res = self.plugin._scan_shortcuts_sync()
         unreg_names = [x["name"] for x in scan_res["unregisteredExecutables"]]
-        ignored_names = [x["name"] for x in scan_res["ignoredExecutables"]]
-        self.assertEqual(unreg_names, ["Play.exe"])
-        self.assertEqual(ignored_names, ["HelperTool.exe"])
+        self.assertEqual(unreg_names, ["Other.exe"])
+        self.assertEqual(scan_res["ignoredExecutables"], [])
 
     def test_get_folder_delete_info(self):
         asyncio.run(self.plugin.save_settings([str(self.games_dir)], [], ""))
@@ -383,6 +392,44 @@ class LibraryDoctorBackendTests(unittest.TestCase):
         paths = {s["path"] for s in suggestions}
         self.assertIn(os.path.abspath(str(downloads)), paths)
         self.assertNotIn(os.path.abspath(str(self.games_dir)), paths)
+
+    def test_scan_index_detects_nested_exe_change_and_prunes_deleted(self):
+        asyncio.run(self.plugin.save_settings([str(self.games_dir)], [], ""))
+        sub_dir, _ = self._create_game("NestedGame/Binaries/Win64", "Game.exe", 512)
+        self._write_vdf([])
+
+        res1 = self.plugin._scan_shortcuts_sync(force_full=False)
+        self.assertEqual(len(res1["unregisteredExecutables"]), 1)
+
+        # Adding an EXE inside the nested Win64 dir does not change NestedGame's mtime,
+        # but must still be detected by per-subdir mtime tracking.
+        extra_exe = sub_dir / "ExtraTool.exe"
+        extra_exe.write_bytes(b"T")
+        res2 = self.plugin._scan_shortcuts_sync(force_full=False)
+        self.assertEqual({x["name"] for x in res2["unregisteredExecutables"]}, {"Game.exe", "ExtraTool.exe"})
+
+        # Deleting the game folder invalidates scan_index and prunes stale entries.
+        deleted = asyncio.run(self.plugin.delete_game_directory(str(self.games_dir / "NestedGame"), str(extra_exe)))
+        self.assertTrue(deleted["success"])
+        idx = self.plugin._load_scan_index()["roots"]
+        self.assertNotIn(os.path.abspath(str(self.games_dir / "NestedGame")), idx)
+
+    def test_storage_sync_skips_size_for_protected_watched_root_exe(self):
+        asyncio.run(self.plugin.save_settings([str(self.games_dir)], [], ""))
+        # One real game folder (2000 bytes) + one standalone exe directly inside watched Games dir
+        game_dir, game_exe = self._create_game("RealGame", "Real.exe", 2000)
+        standalone_exe = self.games_dir / "Standalone.exe"
+        standalone_exe.write_bytes(b"S" * 500)
+        self._write_vdf([
+            {"appid": 0x80006001, "name": "Real Game", "exe": str(game_exe), "start_dir": str(game_dir)},
+            {"appid": 0x80006002, "name": "Standalone", "exe": str(standalone_exe), "start_dir": str(self.games_dir)},
+        ])
+
+        storage = asyncio.run(self.plugin.get_library_storage(False))
+        self.assertEqual(storage["totalBytes"], 2000)
+        standalone_entry = next(g for g in storage["games"] if g["name"] == "Standalone")
+        self.assertFalse(standalone_entry["canDelete"])
+        self.assertEqual(standalone_entry["sizeBytes"], 0)
 
 
 if __name__ == "__main__":

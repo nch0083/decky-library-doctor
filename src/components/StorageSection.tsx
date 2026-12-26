@@ -88,6 +88,7 @@ export function StorageSection({
       if (!backup.success) throw new Error(backup.error || "Backup failed");
 
       const appIds: number[] = [];
+      const freedPaths = new Map<string, number>();
       for (const game of targets) {
         const removed = await deleteGameDirectory(game.root, game.exe);
         if (!removed.success) {
@@ -96,9 +97,12 @@ export function StorageSection({
           }
           continue;
         }
-        freed += game.sizeBytes;
+        if (!removed.alreadyMissing && game.root && !freedPaths.has(game.root)) {
+          freedPaths.set(game.root, game.sizeBytes);
+        }
         appIds.push(...game.appIds);
       }
+      for (const bytes of freedPaths.values()) freed += bytes;
 
       if (appIds.length) {
         await removeAppsFromAllCollections(appIds);

@@ -150,6 +150,74 @@ export function showDeleteConfirm(ids: number[], onConfirm: () => void) {
   showModal(<Content />);
 }
 
+export function showOrphanArtworkConfirm(
+  files: { name: string; sizeBytes: number }[],
+  totalBytes: number,
+  onConfirm: () => void,
+) {
+  const sample = files.slice(0, 10);
+  const Content = ({ closeModal }: { closeModal?: () => void }) => (
+    <ModalRoot onCancel={() => closeModal?.()}>
+      <div style={{ padding: "10px 16px 18px", minWidth: "520px", maxWidth: "680px" }}>
+        <h2>{tr("orphanArtworkConfirmTitle", { count: files.length })}</h2>
+        <div style={{ fontSize: "13px", fontWeight: 900, marginBottom: "6px", color: actionColors.primary }}>
+          {tr("storageFreed")}: {formatBytes(totalBytes)}
+        </div>
+        <p style={{ fontSize: "13px", lineHeight: 1.45 }}>
+          {tr("orphanArtworkConfirmDesc", { size: formatBytes(totalBytes) })}
+        </p>
+        {sample.length > 0 && (
+          <div style={{ maxHeight: "28vh", overflowY: "auto", padding: "4px 0" }}>
+            {sample.map((f) => (
+              <div
+                key={f.name}
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                  padding: "4px 8px",
+                  margin: "2px 0",
+                  borderRadius: "6px",
+                  background: "rgba(255,255,255,.035)",
+                  fontSize: "11px",
+                }}
+              >
+                <span style={{ fontWeight: 700 }}>{f.name}</span>
+                <span style={{ color: actionColors.primary }}>{formatBytes(f.sizeBytes)}</span>
+              </div>
+            ))}
+          </div>
+        )}
+        <DirectionalNavZone
+          orientation="horizontal"
+          lockCross
+          style={{
+            display: "grid",
+            gridTemplateColumns: "1fr 1fr",
+            gap: "10px",
+            marginTop: "14px",
+            width: "100%",
+          }}
+        >
+          <DialogButton onClick={() => closeModal?.()} style={{ width: "100%", minWidth: 0, margin: 0 }}>
+            {tr("cancel")}
+          </DialogButton>
+          <DialogButton
+            onClick={() => {
+              closeModal?.();
+              onConfirm();
+            }}
+            style={{ width: "100%", minWidth: 0, margin: 0, color: actionColors.danger, fontWeight: 800 }}
+          >
+            {tr("cleanOrphanArtwork", { size: formatBytes(totalBytes) })}
+          </DialogButton>
+        </DirectionalNavZone>
+      </div>
+    </ModalRoot>
+  );
+  showModal(<Content />);
+}
+
 export function showCollectionPickerModal({
   collections,
   selectedCollectionId,

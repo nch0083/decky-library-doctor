@@ -6,7 +6,7 @@ Decky Loader plugin for cleaning and maintaining non-Steam shortcuts on Steam De
 
 ## Current version
 
-**v0.21.0 · by nach**
+**v0.21.1 · by nach**
 
 ## Features
 

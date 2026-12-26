@@ -35,7 +35,7 @@ import {
   SectionToggle,
   SettingsIconButton,
 } from "./components/Common";
-import { showDeleteConfirm, showSettingsModal } from "./components/Modals";
+import { showDeleteConfirm, showOrphanArtworkConfirm, showSettingsModal } from "./components/Modals";
 import { StorageSection } from "./components/StorageSection";
 import { UnregisteredSection } from "./components/UnregisteredSection";
 import { tr } from "./i18n";
@@ -65,14 +65,12 @@ type OpenGroupsState = {
   missing: boolean;
   offline: boolean;
   invalid: boolean;
-  ignored: boolean;
 };
 
 const CLOSED_GROUPS: OpenGroupsState = {
   missing: false,
   offline: false,
   invalid: false,
-  ignored: false,
 };
 
 function Content() {
@@ -80,8 +78,6 @@ function Content() {
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [selectedDuplicates, setSelectedDuplicates] = useState<Set<number>>(new Set());
   const [selectedUnregistered, setSelectedUnregistered] = useState<Set<string>>(new Set());
-  const [selectedIgnored, setSelectedIgnored] = useState<Set<string>>(new Set());
-  const [ignoredExecutables, setIgnoredExecutables] = useState<string[]>([]);
   const [watchedFolders, setWatchedFolders] = useState<string[]>([]);
   const [userHome, setUserHome] = useState("/home/deck");
   const [busy, setBusy] = useState(false);
@@ -101,15 +97,16 @@ function Content() {
   const [storageBusy, setStorageBusy] = useState(false);
   const [collectionRefreshToken, setCollectionRefreshToken] = useState(0);
   const [focusedDashboardCard, setFocusedDashboardCard] = useState<
-    "missing" | "duplicates" | "unregistered" | "ignored" | null
+    "missing" | "duplicates" | "unregistered" | "orphanArtwork" | null
   >(null);
 
   const missingSectionRef = useRef<HTMLDivElement | null>(null);
   const duplicateSectionRef = useRef<HTMLDivElement | null>(null);
   const unregisteredSectionRef = useRef<HTMLDivElement | null>(null);
-  const ignoredSectionRef = useRef<HTMLDivElement | null>(null);
+  const orphanArtworkSectionRef = useRef<HTMLDivElement | null>(null);
   const scanInFlight = useRef(false);
   const sessionAddedPaths = useRef<Set<string>>(new Set());
+  const sessionAddedGameRoots = useRef<Set<string>>(new Set());
   const activeScanIdRef = useRef<number>(0);
   const handledScanIdRef = useRef<number>(0);
   const loadingArtworkIds = useRef<Set<number>>(new Set());
@@ -126,15 +123,13 @@ function Content() {
   const persistSettings = useCallback(
     async (
       folders: string[],
-      ignored: string[] = ignoredExecutables,
       compatTool: string = defaultCompatTool,
       autoCollection: string = autoAddCollectionId,
       cleanArtwork: boolean = cleanArtworkOnDelete,
     ) => {
       try {
-        const saved = await saveSettings(folders, ignored, compatTool, autoCollection, cleanArtwork);
+        const saved = await saveSettings(folders, [], compatTool, autoCollection, cleanArtwork);
         setWatchedFolders(saved.watchedFolders ?? []);
-        setIgnoredExecutables(saved.ignoredExecutables ?? []);
         setDefaultCompatTool(saved.defaultCompatTool ?? "");
         setAutoAddCollectionId(saved.autoAddCollectionId ?? "");
         setCleanArtworkOnDelete(saved.cleanArtworkOnDelete ?? true);
@@ -145,13 +140,17 @@ function Content() {
         return null;
       }
     },
-    [ignoredExecutables, defaultCompatTool, autoAddCollectionId, cleanArtworkOnDelete],
+    [defaultCompatTool, autoAddCollectionId, cleanArtworkOnDelete],
   );
 
   const commitScanResult = useCallback(async (data: ScanResult) => {
     const parentDir = (value: string) => value.replace(/\\/g, "/").replace(/\/[^/]+$/, "");
     const visibleUnregistered = data.unregisteredExecutables
-      .filter((x) => !sessionAddedPaths.current.has(x.path))
+      .filter(
+        (x) =>
+          !sessionAddedPaths.current.has(x.path) &&
+          !(x.gameRoot && x.gameRoot !== x.rootFolder && sessionAddedGameRoots.current.has(x.gameRoot.toLowerCase())),
+      )
       .sort(
         (a, b) =>
           parentDir(a.path).localeCompare(parentDir(b.path)) ||
@@ -165,7 +164,6 @@ function Content() {
     setSelected(new Set());
     setSelectedDuplicates(new Set());
     setSelectedUnregistered(new Set());
-    setSelectedIgnored(new Set());
     setWatchedFolders(data.watchedFolders ?? []);
     setLastScanLabel(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
   }, []);
@@ -189,7 +187,6 @@ function Content() {
       setSelected(new Set());
       setSelectedDuplicates(new Set());
       setSelectedUnregistered(new Set());
-      setSelectedIgnored(new Set());
       try {
         const started = await startScan(forceFull);
         activeScanIdRef.current = started.scanId;
@@ -265,7 +262,6 @@ function Content() {
         const s = await getSettings();
         if (cancelled) return;
         setWatchedFolders(s.watchedFolders ?? []);
-        setIgnoredExecutables(s.ignoredExecutables ?? []);
         setDefaultCompatTool(s.defaultCompatTool ?? "");
         setAutoAddCollectionId(s.autoAddCollectionId ?? "");
         setCleanArtworkOnDelete(s.cleanArtworkOnDelete ?? true);
@@ -435,6 +431,7 @@ function Content() {
   const toggleGroup = (key: keyof OpenGroupsState) => {
     setOpenDuplicateGames(new Set());
     setOpenUnregisteredGames(new Set());
+    setSelected(new Set());
     setOpenGroups((v) => ({ ...CLOSED_GROUPS, [key]: !v[key] }));
   };
 
@@ -451,13 +448,13 @@ function Content() {
   };
 
   const jumpToSection = (
-    key: "missing" | "duplicates" | "unregistered" | "ignored",
+    key: "missing" | "duplicates" | "unregistered" | "orphanArtwork",
     ref: React.RefObject<HTMLDivElement | null>,
   ) => {
     setFocusedDashboardCard(null);
     closeAllExpandableGroups();
-    if (key === "missing" || key === "ignored") {
-      setOpenGroups({ ...CLOSED_GROUPS, [key]: true });
+    if (key === "missing") {
+      setOpenGroups({ ...CLOSED_GROUPS, missing: true });
     }
     window.setTimeout(() => {
       const section = ref.current;
@@ -510,17 +507,14 @@ function Content() {
       }
     }
     setSelectedDuplicates(copies);
+    toaster.toast({
+      title: tr("pluginName"),
+      body: copies.size > 0 ? tr("duplicateCopiesSelected", { count: copies.size }) : tr("noDuplicateCopiesToSelect"),
+    });
   };
 
   const toggleUnregistered = (path: string) =>
     setSelectedUnregistered((cur) => {
-      const n = new Set(cur);
-      n.has(path) ? n.delete(path) : n.add(path);
-      return n;
-    });
-
-  const toggleIgnored = (path: string) =>
-    setSelectedIgnored((cur) => {
       const n = new Set(cur);
       n.has(path) ? n.delete(path) : n.add(path);
       return n;
@@ -595,6 +589,9 @@ function Content() {
           ok++;
           succeeded.push(exe.path);
           sessionAddedPaths.current.add(exe.path);
+          if (exe.gameRoot && exe.gameRoot !== exe.rootFolder) {
+            sessionAddedGameRoots.current.add(exe.gameRoot.toLowerCase());
+          }
         } catch (e) {
           failed.push(`${exe.name}: ${String(e)}`);
         }
@@ -604,15 +601,18 @@ function Content() {
         setCollectionRefreshToken((n) => n + 1);
       }
       if (succeeded.length && result) {
+        const isSuppressed = (x: { path: string; gameRoot?: string; rootFolder: string }) =>
+          sessionAddedPaths.current.has(x.path) ||
+          Boolean(x.gameRoot && x.gameRoot !== x.rootFolder && sessionAddedGameRoots.current.has(x.gameRoot.toLowerCase()));
         setResult({
           ...result,
-          unregisteredExecutables: result.unregisteredExecutables.filter(
-            (x) => !sessionAddedPaths.current.has(x.path),
-          ),
+          unregisteredExecutables: result.unregisteredExecutables.filter((x) => !isSuppressed(x)),
         });
         setSelectedUnregistered((cur) => {
           const next = new Set(cur);
-          for (const p of succeeded) next.delete(p);
+          for (const x of result.unregisteredExecutables) {
+            if (isSuppressed(x)) next.delete(x.path);
+          }
           return next;
         });
       }
@@ -623,42 +623,6 @@ function Content() {
     } finally {
       setBusy(false);
     }
-  };
-
-  const markSelectedNotGame = async (paths: string[] = Array.from(selectedUnregistered)) => {
-    if (!result || !paths.length) return;
-    const pathSet = new Set(paths);
-    const nextIgnored = Array.from(new Set([...ignoredExecutables, ...paths]));
-    const saved = await persistSettings(watchedFolders, nextIgnored);
-    if (!saved) return;
-    const moved = result.unregisteredExecutables.filter((x) => pathSet.has(x.path));
-    setResult({
-      ...result,
-      unregisteredExecutables: result.unregisteredExecutables.filter((x) => !pathSet.has(x.path)),
-      ignoredExecutables: [...result.ignoredExecutables, ...moved],
-    });
-    setSelectedUnregistered((cur) => {
-      const next = new Set(cur);
-      for (const p of paths) next.delete(p);
-      return next;
-    });
-  };
-
-  const removeSelectedIgnored = async () => {
-    if (!selectedIgnored.size) return;
-    const removedSet = new Set(selectedIgnored);
-    const nextIgnored = ignoredExecutables.filter((path) => !removedSet.has(path));
-    const saved = await persistSettings(watchedFolders, nextIgnored);
-    if (!saved) return;
-    if (result) {
-      const restored = result.ignoredExecutables.filter((x) => removedSet.has(x.path));
-      setResult({
-        ...result,
-        ignoredExecutables: result.ignoredExecutables.filter((x) => !removedSet.has(x.path)),
-        unregisteredExecutables: [...result.unregisteredExecutables, ...restored],
-      });
-    }
-    setSelectedIgnored(new Set());
   };
 
   const handleUnregisteredFolderDeleted = (deletedRoot: string) => {
@@ -672,7 +636,6 @@ function Content() {
       return {
         ...cur,
         unregisteredExecutables: cur.unregisteredExecutables.filter((x) => keep(x.gameRoot, x.path)),
-        ignoredExecutables: cur.ignoredExecutables.filter((x) => keep(x.gameRoot, x.path)),
       };
     });
     setOpenUnregisteredGames((cur) => {
@@ -682,7 +645,7 @@ function Content() {
     });
   };
 
-  const handleCleanOrphanArtwork = async () => {
+  const executeCleanOrphanArtwork = async () => {
     const files = result?.orphanArtwork?.files ?? [];
     if (!files.length || busy) return;
     setBusy(true);
@@ -707,6 +670,12 @@ function Content() {
     }
   };
 
+  const handleCleanOrphanArtwork = () => {
+    const art = result?.orphanArtwork;
+    if (!art || !art.files.length || busy) return;
+    showOrphanArtworkConfirm(art.files, art.totalBytes, () => void executeCleanOrphanArtwork());
+  };
+
   const visibleDuplicateSelection = useMemo(() => {
     const ids = new Set(
       duplicateGameGroups.flatMap((g) =>
@@ -728,6 +697,13 @@ function Content() {
   const allMissingSelected =
     selectableMissingIds.length > 0 && selectableMissingIds.every((id) => selected.has(id));
 
+  const selectableInvalidIds = useMemo(
+    () => itemsByStatus.invalid.map((x) => x.appId).filter((id): id is number => id != null),
+    [itemsByStatus.invalid],
+  );
+  const allInvalidSelected =
+    selectableInvalidIds.length > 0 && selectableInvalidIds.every((id) => selected.has(id));
+
   const openSettings = () => {
     showSettingsModal({
       watchedFolders,
@@ -745,7 +721,6 @@ function Content() {
         }
         const saved = await persistSettings(
           nextFolders,
-          ignoredExecutables,
           nextCompat,
           nextAutoCollection,
           nextCleanArtwork,
@@ -756,7 +731,6 @@ function Content() {
           setSelected(new Set());
           setSelectedDuplicates(new Set());
           setSelectedUnregistered(new Set());
-          setSelectedIgnored(new Set());
           closeAllExpandableGroups();
           setCollectionRefreshToken((n) => n + 1);
         }
@@ -903,12 +877,12 @@ function Content() {
                   disabled: result.unregisteredExecutables.length === 0,
                 },
                 {
-                  label: tr("notAGame"),
-                  value: result.ignoredExecutables.length,
-                  color: "#b8b8b8",
-                  key: "ignored" as const,
-                  ref: ignoredSectionRef,
-                  disabled: result.ignoredExecutables.length === 0,
+                  label: tr("orphanArtwork"),
+                  value: result.orphanArtwork?.count ?? 0,
+                  color: actionColors.danger,
+                  key: "orphanArtwork" as const,
+                  ref: orphanArtworkSectionRef,
+                  disabled: (result.orphanArtwork?.count ?? 0) === 0,
                 },
               ]
                 .reduce(
@@ -922,7 +896,7 @@ function Content() {
                       label: string;
                       value: number;
                       color: string;
-                      key: "missing" | "duplicates" | "unregistered" | "ignored";
+                      key: "missing" | "duplicates" | "unregistered" | "orphanArtwork";
                       ref: React.RefObject<HTMLDivElement | null>;
                       disabled: boolean;
                     }>
@@ -1143,7 +1117,31 @@ function Content() {
               onClick={() => toggleGroup("invalid")}
             />
           </PanelSectionRow>
-          {openGroups.invalid && renderShortcutRows(itemsByStatus.invalid)}
+          {openGroups.invalid && (
+            <>
+              {selectableInvalidIds.length > 1 && (
+                <PanelSectionRow>
+                  <ActionButton
+                    tone="neutral"
+                    onClick={() =>
+                      setSelected(allInvalidSelected ? new Set() : new Set(selectableInvalidIds))
+                    }
+                    disabled={busy}
+                  >
+                    {allInvalidSelected ? tr("clearSelection") : tr("selectAll")} ({selectableInvalidIds.length})
+                  </ActionButton>
+                </PanelSectionRow>
+              )}
+              {renderShortcutRows(itemsByStatus.invalid)}
+              {selected.size > 0 && (
+                <PanelSectionRow>
+                  <ActionButton tone="danger" onClick={() => confirmRemoval([...selected])} disabled={busy}>
+                    {tr("removeSelected", { count: selected.size })}
+                  </ActionButton>
+                </PanelSectionRow>
+              )}
+            </>
+          )}
         </PanelSection>
       )}
 
@@ -1298,22 +1296,24 @@ function Content() {
       )}
 
       {result && result.orphanArtwork && result.orphanArtwork.count > 0 && (
-        <PanelSection title={tr("orphanArtwork")}>
-          <PanelSectionRow>
-            <div style={{ width: "100%" }}>
-              <div style={{ fontSize: "10.5px", opacity: 0.72, padding: "2px 4px 4px" }}>
-                {tr("orphanArtworkDesc", {
-                  count: result.orphanArtwork.count,
-                  size: formatBytes(result.orphanArtwork.totalBytes),
-                })}
+        <div ref={orphanArtworkSectionRef}>
+          <PanelSection title={tr("orphanArtwork")}>
+            <PanelSectionRow>
+              <div style={{ width: "100%" }}>
+                <div style={{ fontSize: "10.5px", opacity: 0.72, padding: "2px 4px 4px" }}>
+                  {tr("orphanArtworkDesc", {
+                    count: result.orphanArtwork.count,
+                    size: formatBytes(result.orphanArtwork.totalBytes),
+                  })}
+                </div>
+                <ActionButton tone="danger" onClick={handleCleanOrphanArtwork} disabled={busy}>
+                  <FaTrash style={{ marginRight: "6px" }} />
+                  {tr("cleanOrphanArtwork", { size: formatBytes(result.orphanArtwork.totalBytes) })}
+                </ActionButton>
               </div>
-              <ActionButton tone="danger" onClick={() => void handleCleanOrphanArtwork()} disabled={busy}>
-                <FaTrash style={{ marginRight: "6px" }} />
-                {tr("cleanOrphanArtwork", { size: formatBytes(result.orphanArtwork.totalBytes) })}
-              </ActionButton>
-            </div>
-          </PanelSectionRow>
-        </PanelSection>
+            </PanelSectionRow>
+          </PanelSection>
+        </div>
       )}
 
       {result && (
@@ -1336,56 +1336,12 @@ function Content() {
                 userHome={userHome}
                 onToggleGame={toggleUnregisteredGame}
                 onToggleExe={toggleUnregistered}
+                onSelectRecommended={(paths) => setSelectedUnregistered(new Set(paths))}
                 onAddSelected={addSelectedExecutables}
-                onMarkNotGame={markSelectedNotGame}
                 onFolderDeleted={handleUnregisteredFolderDeleted}
               />
             </div>
           )}
-          <div ref={ignoredSectionRef}>
-            <PanelSectionRow>
-              <SectionToggle
-                tone="neutral"
-                open={openGroups.ignored}
-                label={tr("notAGame")}
-                count={result.ignoredExecutables.length}
-                onClick={() => toggleGroup("ignored")}
-              />
-            </PanelSectionRow>
-            {openGroups.ignored && (
-              <>
-                {result.ignoredExecutables.map((exe) => (
-                  <PanelSectionRow key={`ignored-${exe.path}`}>
-                    <div style={{ width: "calc(100% - 4px)", margin: "0 2px", boxSizing: "border-box", overflow: "hidden" }}>
-                      <ToggleField
-                        label={<span style={{ fontSize: "11px", fontWeight: 700 }}>{exe.name}</span>}
-                        checked={selectedIgnored.has(exe.path)}
-                        onChange={() => toggleIgnored(exe.path)}
-                      />
-                      <div
-                        style={{
-                          fontSize: "9px",
-                          lineHeight: 1.2,
-                          opacity: 0.52,
-                          wordBreak: "break-all",
-                          padding: "0 6px 2px",
-                        }}
-                      >
-                        <PathWithBoldFilename path={exe.path} userHome={userHome} />
-                      </div>
-                    </div>
-                  </PanelSectionRow>
-                ))}
-                {selectedIgnored.size > 0 && (
-                  <PanelSectionRow>
-                    <ActionButton tone="neutral" onClick={() => void removeSelectedIgnored()} disabled={busy}>
-                      {tr("removeSelectedIgnored", { count: selectedIgnored.size })}
-                    </ActionButton>
-                  </PanelSectionRow>
-                )}
-              </>
-            )}
-          </div>
         </PanelSection>
       )}
     </>
